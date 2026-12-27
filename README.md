@@ -30,7 +30,7 @@ This utility automatically:
 1. **Detects boss kills** - Finds wrapped gold announcements near the top of the selected game window and recognizes both boss name and map type
 2. **Logs boss announcements** - Starts a 175-minute Normal or 115-minute PK/PVP countdown
 3. **Shows a respawn queue** - Lists each recorded Normal or PK timer separately, with the next respawn first
-4. **Monitors WoE castles** - Shows one row per unique castle name with its current guild occupant in a separate tab
+4. **Monitors WoE castles** - Shows 10 fixed, scrollable castle cards grouped by realm, each with its current guild occupant
 5. **Shows character-region OCR** - Displays the text read from the upper-left character area
 6. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
 
@@ -52,7 +52,7 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 1. Select the Ragnarok client to monitor.
 2. Start monitoring. Character and boss announcement status appear above the timer table.
 3. The queue shows each recorded boss/mode timer on its own row. Ready bosses appear first, then upcoming respawns in chronological order.
-4. Open **WoE Castles** to see the current guild occupant for each detected castle. Castle names are the unique row key, so region OCR variation does not create duplicates; clear OCR spelling variants are coalesced. The table uses the same selected-client capture and is held for the current app run.
+4. Open **WoE Castles** to see all 10 open castles grouped by realm. Each compact card updates with its current guild occupant; scroll the tab on smaller windows. OCR is matched to the known castle names before updating, and unknown text cannot create duplicate cards. Ownership is held for the current app run.
 ```
 
 ## Usage - 2 Steps
@@ -94,7 +94,7 @@ The current open-castle list is canonicalized against the [RO:ZG WoE overview](h
 - **Prontera · Valkyrie Realm:** Kriemhild, Swanhild, Fadhgridh, Skoegul, Gondul
 - **Payon · Greenwood Lake:** Bright Arbor, Sacred Palace, Holy Shadow, Scarlet Palace, Bamboo Groove Hill
 
-The source lists these 10 as open and 10 others as not yet open. OCR variants of listed names are normalized to the canonical spelling; unrecognized names remain visible as read.
+The source lists these 10 as open and 10 others as not yet open. OCR variants of listed names are normalized to the canonical spelling; announcements without a confident match to one of the 10 are ignored.
 
 ## System Check
 

@@ -4,7 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -553,49 +553,66 @@ class AnnouncementDetectionTests(unittest.TestCase):
         self.assertEqual(normalize_woe_castle_name("Fadharidh"), "Fadhgridh")
         self.assertEqual(normalize_woe_castle_name("Skaqul"), "Skoegul")
         self.assertEqual(normalize_woe_castle_name("Scar 7 lace"), "Scarlet Palace")
-        self.assertEqual(normalize_woe_castle_name("Unknown Fortress"), "Unknown Fortress")
+        self.assertIsNone(normalize_woe_castle_name("Unknown Fortress"))
+        self.assertEqual(
+            parse_woe_announcement(
+                "Guild [Owner] has taken control of 'Fadharidh' in (Valkyrie Realm)"
+            ),
+            ("Owner", "Fadhgridh", "Valkyrie Realm"),
+        )
+        self.assertIsNone(
+            parse_woe_announcement(
+                "Guild [Owner] has taken control of 'Unknown Fortress' "
+                "in [Prontera]; Bamboo Groove Hill"
+            )
+        )
 
-    def test_woe_table_tracks_current_guild_per_castle(self):
+    def test_woe_cards_track_current_guild_per_castle(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.last_woe_event = None
         app.last_woe_detection_time = None
-        app.woe_castles = {}
+        app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
         app.woe_status = Mock()
-        app.woe_tree = FakeTree()
 
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lab")
         app.log_woe_event("Guardians", "Holy Shadow", "Greenwood Lab")
-        app.log_woe_event("Guardians", "WoE Castle", "Prontera")
+        app.log_woe_event("Guardians", "Bamboo Groove Hill", "Greenwood Lake")
 
-        self.assertEqual(len(app.woe_tree.rows), 2)
-        holy_shadow_id = app.woe_castles["holyshadow"]
-        self.assertEqual(
-            app.woe_tree.rows[holy_shadow_id],
-            ("Holy Shadow", "Guardians"),
+        app.woe_castles["Holy Shadow"].configure.assert_called_with(
+            text="Guardians",
+            foreground="#f2f5f7",
+        )
+        app.woe_castles["Bamboo Groove Hill"].configure.assert_called_once_with(
+            text="Guardians",
+            foreground="#f2f5f7",
+        )
+        app.woe_status.configure.assert_called_with(
+            text=ANY,
+            foreground="green",
         )
         self.assertEqual(app.woe_status.configure.call_count, 3)
 
-    def test_woe_table_coalesces_clear_ocr_variants_of_unique_castle_names(self):
+    def test_woe_cards_coalesce_clear_ocr_variants_of_unique_castle_names(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.last_woe_event = None
         app.last_woe_detection_time = None
-        app.woe_castles = {}
+        app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
         app.woe_status = Mock()
-        app.woe_tree = FakeTree()
 
         app.log_woe_event("Guild A", "Scarlet Palace", "Greenwood Lake")
         app.log_woe_event("Guild B", "Scar 7 lace", "Greenwood Lab")
         app.log_woe_event("Guild C", "Skaqul", "Valkyrie Realm")
 
-        self.assertEqual(len(app.woe_tree.rows), 2)
-        scarlet_id = app.woe_castles["scarletpalace"]
-        self.assertEqual(
-            app.woe_tree.rows[scarlet_id],
-            ("Scarlet Palace", "Guild B"),
+        app.woe_castles["Scarlet Palace"].configure.assert_called_with(
+            text="Guild B",
+            foreground="#f2f5f7",
         )
-        self.assertIn("skoegul", app.woe_castles)
+        app.woe_castles["Skoegul"].configure.assert_called_once_with(
+            text="Guild C",
+            foreground="#f2f5f7",
+        )
 
 
 class CaptureFallbackTests(unittest.TestCase):

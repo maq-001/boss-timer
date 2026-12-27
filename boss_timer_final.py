@@ -49,17 +49,26 @@ RESPAWN_TIMES = {
 }
 MAP_TYPES = tuple(RESPAWN_TIMES)
 UNPARSED_LEGACY_RECORD = "_legacy_unparsed"
-WOE_CASTLE_NAMES = (
-    "Kriemhild",
-    "Swanhild",
-    "Fadhgridh",
-    "Skoegul",
-    "Gondul",
-    "Bright Arbor",
-    "Sacred Palace",
-    "Holy Shadow",
-    "Scarlet Palace",
-    "Bamboo Groove Hill",
+WOE_CASTLE_GROUPS = (
+    (
+        "PRONTERA / VALKYRIE",
+        ("Kriemhild", "Swanhild", "Fadhgridh", "Skoegul", "Gondul"),
+    ),
+    (
+        "PAYON / GREENWOOD",
+        (
+            "Bright Arbor",
+            "Sacred Palace",
+            "Holy Shadow",
+            "Scarlet Palace",
+            "Bamboo Groove Hill",
+        ),
+    ),
+)
+WOE_CASTLE_NAMES = tuple(
+    castle
+    for _realm, castles in WOE_CASTLE_GROUPS
+    for castle in castles
 )
 
 
@@ -68,24 +77,66 @@ def normalize_woe_castle_name(name):
         character.casefold() for character in name if character.isalnum()
     )
     if not normalized_name:
-        return name.strip()
+        return None
 
-    matches = sorted(
-        (
-            SequenceMatcher(
-                None,
-                normalized_name,
-                "".join(character.casefold() for character in candidate if character.isalnum()),
-            ).ratio(),
-            candidate,
+    scores = []
+    for candidate in WOE_CASTLE_NAMES:
+        normalized_candidate = "".join(
+            character.casefold()
+            for character in candidate
+            if character.isalnum()
         )
-        for candidate in WOE_CASTLE_NAMES
-    )
-    best_score, best_name = matches[-1]
-    next_score = matches[-2][0]
+        scores.append(
+            (
+                SequenceMatcher(None, normalized_name, normalized_candidate).ratio(),
+                candidate,
+            )
+        )
+    scores.sort(reverse=True)
+    best_score, best_name = scores[0]
+    next_score = scores[1][0]
     if best_score >= 0.6 and best_score - next_score >= 0.05:
         return best_name
-    return name.strip()
+    return None
+
+
+def _find_woe_castle_in_announcement(text):
+    normalized_text = "".join(
+        character.casefold() for character in text if character.isalnum()
+    )[:80]
+    if not normalized_text:
+        return None
+
+    for start in range(min(9, len(normalized_text))):
+        matches = []
+        for castle in WOE_CASTLE_NAMES:
+            normalized_castle = "".join(
+                character.casefold()
+                for character in castle
+                if character.isalnum()
+            )
+            best_score = 0
+            for length in range(
+                max(1, len(normalized_castle) - 3),
+                len(normalized_castle) + 4,
+            ):
+                candidate = normalized_text[start:start + length]
+                best_score = max(
+                    best_score,
+                    SequenceMatcher(
+                        None,
+                        candidate,
+                        normalized_castle,
+                    ).ratio(),
+                )
+            matches.append((best_score, castle))
+
+        matches.sort(reverse=True)
+        best_score, best_castle = matches[0]
+        next_score = matches[1][0]
+        if best_score >= 0.6 and best_score - next_score >= 0.05:
+            return best_castle
+    return None
 
 
 def make_kill_record(kill_time, map_type):
@@ -311,20 +362,27 @@ def parse_woe_announcement(text):
     if phrase_end <= phrase_start or phrase_end > len(source_positions):
         return None
     remaining = announcement_tail[source_positions[phrase_end - 1] + 1:]
+    castle_text = remaining
+    location_start = re.search(r"\s+in\s*[\[(]", remaining, re.IGNORECASE)
+    if location_start:
+        castle_text = remaining[:location_start.start()]
+    castle = _find_woe_castle_in_announcement(castle_text)
+    if not castle:
+        return None
+
     location_match = re.search(
-        r"in\s*\[(?P<location>[^\]]+)\]",
+        r"in\s*[\[(](?P<location>[^\]\)]+)[\]\)]",
         remaining,
         re.IGNORECASE,
     )
-    if not location_match:
-        return None
 
     guild = guild_match.group("guild").strip()
-    castle = remaining[:location_match.start()].strip(
-        " \t\r\n'\"“”‘’[]():-\ufffd"
+    location = (
+        location_match.group("location").strip(" \t\r\n\ufffd")
+        if location_match
+        else ""
     )
-    location = location_match.group("location").strip(" \t\r\n\ufffd")
-    if not guild or not castle or not location:
+    if not guild:
         return None
     return guild, castle, location
 
@@ -441,21 +499,6 @@ class BossRespawnTimer:
         style.configure("TButton", font=("Arial", 9))
         style.configure("Treeview", font=("Arial", 9), rowheight=26)
         style.configure("Treeview.Heading", font=("Arial", 9, "bold"), padding=(4, 2))
-        style.configure(
-            "WoE.Treeview",
-            background="#17212b",
-            foreground="#e8edf0",
-            fieldbackground="#17212b",
-            rowheight=38,
-            font=("Segoe UI", 10),
-        )
-        style.configure(
-            "WoE.Treeview.Heading",
-            background="#283744",
-            foreground="#efc968",
-            font=("Segoe UI", 9, "bold"),
-            padding=(8, 8),
-        )
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True)
@@ -575,51 +618,107 @@ class BossRespawnTimer:
 
         self.tree_items = {}
 
-        woe_frame = ttk.Frame(self.woe_tab, padding=8)
+        woe_frame = ttk.Frame(self.woe_tab, padding=6)
         woe_frame.pack(fill=tk.BOTH, expand=True)
         ttk.Label(
             woe_frame,
-            text="CASTLE CONTROL",
-            font=("Segoe UI", 15, "bold"),
+            text="WOE CASTLES - 10 OPEN",
+            font=("Segoe UI", 12, "bold"),
             foreground="#b28a37",
-        ).pack(anchor=tk.W, pady=(4, 2))
-        ttk.Label(
-            woe_frame,
-            text="Current guild ownership",
-            font=("Segoe UI", 9),
-        ).pack(anchor=tk.W, pady=(0, 10))
+        ).pack(anchor=tk.W, pady=(0, 4))
         self.woe_status = ttk.Label(
             woe_frame,
-            text="No castles detected · Start monitoring from Boss Timers",
+            text="Waiting for a WoE capture announcement",
             foreground="#777777",
-            wraplength=560,
+            font=("Arial", 8),
+            wraplength=440,
             justify=tk.LEFT,
         )
-        self.woe_status.pack(fill=tk.X, anchor=tk.W, pady=(0, 6))
-        woe_table_frame = ttk.Frame(woe_frame)
-        woe_table_frame.pack(fill=tk.BOTH, expand=True)
-        woe_scroll = ttk.Scrollbar(woe_table_frame, orient=tk.VERTICAL)
-        woe_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.woe_tree = ttk.Treeview(
-            woe_table_frame,
-            columns=("Castle", "Current Guild"),
-            show="headings",
-            style="WoE.Treeview",
-            yscrollcommand=woe_scroll.set,
+        self.woe_status.pack(fill=tk.X, anchor=tk.W, pady=(0, 4))
+        cards_frame = ttk.Frame(woe_frame)
+        cards_frame.pack(fill=tk.BOTH, expand=True)
+        woe_canvas = tk.Canvas(cards_frame, highlightthickness=0)
+        woe_scroll = ttk.Scrollbar(
+            cards_frame,
+            orient=tk.VERTICAL,
+            command=woe_canvas.yview,
         )
-        woe_scroll.config(command=self.woe_tree.yview)
-        self.woe_tree.heading("Castle", text="CASTLE")
-        self.woe_tree.heading("Current Guild", text="CURRENT GUILD")
-        self.woe_tree.column("Castle", width=300, minwidth=150, anchor=tk.W, stretch=True)
-        self.woe_tree.column("Current Guild", width=240, minwidth=140, anchor=tk.W, stretch=True)
-        self.woe_tree.pack(fill=tk.BOTH, expand=True)
+        woe_canvas.configure(yscrollcommand=woe_scroll.set)
+        woe_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        woe_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        woe_grid = ttk.Frame(woe_canvas)
+        woe_grid_window = woe_canvas.create_window(
+            (0, 0),
+            window=woe_grid,
+            anchor=tk.NW,
+        )
+
+        def update_scroll_region(_event):
+            woe_canvas.configure(scrollregion=woe_canvas.bbox("all"))
+
+        def update_grid_width(event):
+            woe_canvas.itemconfigure(woe_grid_window, width=event.width)
+
+        woe_grid.bind("<Configure>", update_scroll_region)
+        woe_canvas.bind("<Configure>", update_grid_width)
+        for column, (realm, castles) in enumerate(WOE_CASTLE_GROUPS):
+            woe_grid.columnconfigure(column, weight=1, uniform="realm")
+            realm_frame = ttk.LabelFrame(
+                woe_grid,
+                text=realm,
+                padding=6,
+                width=220,
+            )
+            realm_frame.grid_propagate(False)
+            realm_frame.grid(
+                row=0,
+                column=column,
+                sticky=tk.NSEW,
+                padx=4,
+                pady=2,
+            )
+            for castle in castles:
+                card = tk.Frame(
+                    realm_frame,
+                    background="#17212b",
+                    padx=6,
+                    pady=3,
+                    highlightbackground="#394956",
+                    highlightthickness=1,
+                )
+                card.pack(fill=tk.X, padx=2, pady=3)
+                tk.Label(
+                    card,
+                    text=castle,
+                    background="#17212b",
+                    foreground="#efc968",
+                    font=("Segoe UI", 8, "bold"),
+                    anchor=tk.W,
+                    wraplength=100,
+                    justify=tk.LEFT,
+                ).grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 4))
+                guild_label = tk.Label(
+                    card,
+                    text="Awaiting",
+                    background="#17212b",
+                    foreground="#b8c2ca",
+                    font=("Segoe UI", 8),
+                    anchor=tk.W,
+                    wraplength=100,
+                    justify=tk.LEFT,
+                )
+                guild_label.grid(row=0, column=1, sticky=tk.NSEW)
+                card.grid_columnconfigure(0, weight=1, uniform="card")
+                card.grid_columnconfigure(1, weight=1, uniform="card")
+                self.woe_castles[castle] = guild_label
+
         ttk.Label(
             woe_frame,
-            text="Updates use the same selected-client capture as boss monitoring; no game memory is read.",
-            font=("Arial", 8),
-            wraplength=560,
+            text="Selected-window capture only; no game memory access.",
+            font=("Arial", 7),
+            wraplength=440,
             justify=tk.LEFT,
-        ).pack(fill=tk.X, anchor=tk.W, pady=(6, 0))
+        ).pack(fill=tk.X, anchor=tk.W, pady=(3, 0))
 
         self.root.bind("<Configure>", self._resize_ui_to_window)
         self.root.after_idle(self._resize_ui_to_window)
@@ -638,6 +737,10 @@ class BossRespawnTimer:
         self.woe_status.configure(
             wraplength=max(240, self.woe_tab.winfo_width() - 32)
         )
+        for guild_label in self.woe_castles.values():
+            guild_label.configure(
+                wraplength=max(80, (self.woe_tab.winfo_width() - 100) // 4)
+            )
 
         tree_width = max(405, self.tree.winfo_width() - 2)
         order_width = max(64, int(tree_width * 0.16))
@@ -1021,10 +1124,10 @@ class BossRespawnTimer:
 
     def log_woe_event(self, guild, castle, _location):
         castle = normalize_woe_castle_name(castle)
-        castle_key = "".join(
-            character.casefold() for character in castle if character.isalnum()
-        )
-        event = (guild, castle_key)
+        if not castle:
+            return
+
+        event = (guild, castle)
         now = datetime.now()
         if (
             event == self.last_woe_event
@@ -1036,29 +1139,13 @@ class BossRespawnTimer:
 
         self.last_woe_event = event
         self.last_woe_detection_time = now
-        item_id = self.woe_castles.get(castle_key)
-        if item_id is None:
-            self.woe_castles[castle_key] = self.woe_tree.insert(
-                "",
-                tk.END,
-                values=(castle, guild),
-            )
-        else:
-            existing_values = self.woe_tree.item(item_id, "values")
-            existing_name = existing_values[0]
-            if sum(character.isalpha() for character in castle) > sum(
-                character.isalpha() for character in existing_name
-            ):
-                existing_name = castle
-            self.woe_tree.item(
-                item_id,
-                values=(existing_name, guild),
-            )
+        guild_label = self.woe_castles.get(castle)
+        if guild_label is None:
+            return
+
+        guild_label.configure(text=guild, foreground="#f2f5f7")
         self.woe_status.configure(
-            text=(
-                f"{len(self.woe_castles)} castles tracked"
-                f" · Updated {now:%H:%M:%S}"
-            ),
+            text=f"{castle} held by {guild} · Updated {now:%H:%M:%S}",
             foreground="green",
         )
     
