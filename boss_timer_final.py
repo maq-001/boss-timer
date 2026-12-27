@@ -43,8 +43,8 @@ if os.path.exists(TESSERACT_PATH):
 
 # Boss respawn times
 RESPAWN_TIMES = {
-    "normal": 115,
-    "pk": 175,
+    "normal": 175,
+    "pk": 115,
 }
 MAP_TYPES = tuple(RESPAWN_TIMES)
 UNPARSED_LEGACY_RECORD = "_legacy_unparsed"
@@ -350,7 +350,7 @@ class BossRespawnTimer:
 
         table_frame = ttk.LabelFrame(
             self.root,
-            text="Boss Timers: Normal 115m / PK 175m",
+            text="Boss Timers: Normal 175m / PK 115m",
             padding=4,
         )
         table_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=3)

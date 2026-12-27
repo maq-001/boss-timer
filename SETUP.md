@@ -60,7 +60,7 @@ python boss_timer_final.py
      - Scan for character name in upper-left corner
      - Monitor top-middle area for yellow boss announcements
      - Display character name when detected
-     - Update only that boss's Normal timer (115 minutes) or PK timer (175 minutes)
+     - Update only that boss's Normal timer (175 minutes) or PK timer (115 minutes)
 
 The app uses Windows Graphics Capture for the selected game HWND when available, which can read an occluded window without taking focus. Its frame pool resizes when the client size changes, including after moving it between differently scaled displays. Windows may show a yellow capture border. If that API is unavailable or the game does not provide usable frames, the app uses screen capture only while both OCR regions are unobstructed; otherwise it waits and identifies the covering window. Keep the game open and not minimized.
 
@@ -68,7 +68,7 @@ The picker includes smaller client windows and reports their display, physical b
 
 4. **View Timers**
    - Each boss has separate Normal respawn/time-left and PK respawn/time-left values
-   - Normal timers are 115 minutes; PK/PVP timers are 175 minutes
+   - Normal timers are 175 minutes; PK/PVP timers are 115 minutes
    - Ready bosses appear first, followed by the soonest respawn
 
 An existing `data/kill_log.json` is migrated on startup: the last kill and map type are retained, the respawn time is recalculated for the new duration, and the file is atomically replaced. If the JSON cannot be read, startup reports the error and leaves the original file untouched.
@@ -86,8 +86,8 @@ An existing `data/kill_log.json` is migrated on startup: the last kill and map t
 
 ## Respawn Times
 
-- **Normal Maps**: 115 minutes
-- **PK/PVP Maps**: 175 minutes
+- **Normal Maps**: 175 minutes
+- **PK/PVP Maps**: 115 minutes
 
 ## Supported Bosses
 

@@ -99,19 +99,19 @@ class KillLogTests(unittest.TestCase):
 
         normal = app.kill_log["Amon Ra"]["normal"]
         pk = app.kill_log["Amon Ra"]["pk"]
-        self.assertEqual(RESPAWN_TIMES, {"normal": 115, "pk": 175})
+        self.assertEqual(RESPAWN_TIMES, {"normal": 175, "pk": 115})
         self.assertEqual(normal, normal_record)
-        self.assertEqual(parse_kill_record(normal)[2], 115)
-        self.assertEqual(parse_kill_record(pk)[2], 175)
+        self.assertEqual(parse_kill_record(normal)[2], 175)
+        self.assertEqual(parse_kill_record(pk)[2], 115)
         self.assertEqual(
             datetime.fromisoformat(normal["respawn_time"])
             - datetime.fromisoformat(normal["last_kill"]),
-            timedelta(minutes=115),
+            timedelta(minutes=175),
         )
         self.assertEqual(
             datetime.fromisoformat(pk["respawn_time"])
             - datetime.fromisoformat(pk["last_kill"]),
-            timedelta(minutes=175),
+            timedelta(minutes=115),
         )
         self.assertEqual(app.save_kill_log.call_count, 2)
 
@@ -152,18 +152,18 @@ class KillLogTests(unittest.TestCase):
         self.assertEqual(migrated["Maya"]["normal"]["note"], "keep this field")
         self.assertEqual(
             migrated["Maya"]["normal"]["respawn_time"],
-            (normal_kill + timedelta(minutes=115)).isoformat(),
+            (normal_kill + timedelta(minutes=175)).isoformat(),
         )
-        self.assertEqual(migrated["Maya"]["normal"]["respawn_minutes"], 115)
+        self.assertEqual(migrated["Maya"]["normal"]["respawn_minutes"], 175)
         self.assertEqual(
             migrated["Orc Lord"]["pk"]["respawn_time"],
-            (pk_kill + timedelta(minutes=175)).isoformat(),
+            (pk_kill + timedelta(minutes=115)).isoformat(),
         )
-        self.assertEqual(migrated["Orc Lord"]["pk"]["respawn_minutes"], 175)
+        self.assertEqual(migrated["Orc Lord"]["pk"]["respawn_minutes"], 115)
         self.assertEqual(migrated["Drake"]["normal"]["killed_at"], normal_kill.isoformat())
         self.assertEqual(
             migrated["Drake"]["normal"]["respawn_time"],
-            (normal_kill + timedelta(minutes=115)).isoformat(),
+            (normal_kill + timedelta(minutes=175)).isoformat(),
         )
 
     def test_migration_keeps_unrecognized_legacy_records(self):
@@ -208,7 +208,7 @@ class KillLogTests(unittest.TestCase):
                     saved = json.load(log_file)
 
             self.assertEqual(saved["Maya"]["normal"]["last_kill"], kill_time.isoformat())
-            self.assertEqual(saved["Maya"]["normal"]["respawn_minutes"], 115)
+            self.assertEqual(saved["Maya"]["normal"]["respawn_minutes"], 175)
             self.assertEqual(os.listdir(directory), ["kill_log.json"])
 
     def test_invalid_json_is_reported_without_overwriting_existing_data(self):
@@ -233,7 +233,7 @@ class KillLogTests(unittest.TestCase):
     def test_independent_countdowns_and_ready_state_are_formatted(self):
         now = datetime(2026, 1, 1, 12, 0)
         normal_record = make_kill_record(
-            now - timedelta(minutes=116),
+            now - timedelta(minutes=176),
             "normal",
         )
         pk_record = make_kill_record(now, "pk")
@@ -244,13 +244,13 @@ class KillLogTests(unittest.TestCase):
         )
         self.assertEqual(
             timer_display_values(pk_record, "pk", now),
-            ((now + timedelta(minutes=175)).strftime("%Y-%m-%d %H:%M"), "2h 55m 0s"),
+            ((now + timedelta(minutes=115)).strftime("%Y-%m-%d %H:%M"), "1h 55m 0s"),
         )
 
     def test_both_timer_columns_show_separate_respawns_and_countdowns(self):
         now = datetime.now()
         normal_record = make_kill_record(
-            now - timedelta(minutes=116),
+            now - timedelta(minutes=176),
             "normal",
         )
         pk_record = make_kill_record(now - timedelta(minutes=20), "pk")
@@ -273,7 +273,7 @@ class KillLogTests(unittest.TestCase):
         app.bosses = ["Baphomet", "Amon Ra"]
         app.kill_log = {
             "Baphomet": {
-                "normal": make_kill_record(now - timedelta(minutes=116), "normal"),
+                "normal": make_kill_record(now - timedelta(minutes=176), "normal"),
             }
         }
         app.tree_items = {"Baphomet": "row-1", "Amon Ra": "row-2"}

@@ -28,7 +28,7 @@ Install Tesseract OCR separately as described in [SETUP.md](SETUP.md). Your loca
 This utility automatically:
 
 1. **Detects boss kills** - Finds wrapped gold announcements near the top of the selected game window and recognizes both boss name and map type
-2. **Logs boss announcements** - Starts a 115-minute Normal or 175-minute PK/PVP countdown
+2. **Logs boss announcements** - Starts a 175-minute Normal or 115-minute PK/PVP countdown
 3. **Shows respawn timers** - Keeps independent Normal and PK countdowns for every boss
 4. **Shows character-region OCR** - Displays the text read from the upper-left character area
 5. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
@@ -50,7 +50,7 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 ```
 1. Select the Ragnarok client to monitor.
 2. Start monitoring. Character and boss announcement status appear above the timer table.
-3. The table shows both Normal (115-minute) and PK (175-minute) timers for each boss, with ready bosses first and upcoming timers ordered by the nearest respawn.
+3. The table shows both Normal (175-minute) and PK (115-minute) timers for each boss, with ready bosses first and upcoming timers ordered by the nearest respawn.
 ```
 
 ## Usage - 2 Steps
@@ -66,10 +66,10 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 - Character status shows the OCR text when the selected game region is readable
 - Kill any boss in-game
 - The detected announcement updates only its matching Normal or PK timer
-- The timer counts down from 115 minutes for Normal or 175 minutes for PK/PVP
+- The timer counts down from 175 minutes for Normal or 115 minutes for PK/PVP
 
 Both timers remain visible for each boss; a timer with no recorded kill shows **Never**.
-Existing kill logs migrate to the separate mode timers on startup. Kill timestamps and map types are retained, the respawn dates are recalculated to 115/175 minutes, and unrecognized records are preserved. A malformed JSON file triggers an error instead of being replaced.
+Existing kill logs migrate to the separate mode timers on startup. Kill timestamps and map types are retained, the respawn dates are recalculated to 175/115 minutes for Normal/PK, and unrecognized records are preserved. A malformed JSON file triggers an error instead of being replaced.
 
 ## Features
 
@@ -81,7 +81,7 @@ Existing kill logs migrate to the separate mode timers on startup. Kill timestam
 | 13 Ragnarok bosses | ✅ |
 | Separate Normal and PK timer per boss | ✅ |
 | Persistent kill logs | ✅ |
-| Normal 115-minute and PK 175-minute durations | ✅ |
+| Normal 175-minute and PK 115-minute durations | ✅ |
 | Reads selected-window frames only (no memory access or injection) | ✅ |
 
 ## System Check
@@ -109,8 +109,8 @@ Edit `data/bosses.json`:
 The defaults are defined in `boss_timer_final.py`:
 ```python
 RESPAWN_TIMES = {
-    "normal": 115,
-    "pk": 175
+    "normal": 175,
+    "pk": 115
 }
 ```
 Each announcement updates only that boss's matching map-type timer.
@@ -161,8 +161,8 @@ Install to: `C:\Program Files\Tesseract-OCR\`
 ## Respawn Times
 
 Respawn durations:
-- **Normal maps**: 115 minutes
-- **PK/PVP maps**: 175 minutes
+- **Normal maps**: 175 minutes
+- **PK/PVP maps**: 115 minutes
 
 ## Launch
 
