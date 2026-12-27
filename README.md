@@ -1,4 +1,4 @@
-# Boss Respawn Timer - Ragnarok Global Zero
+# MaqTools-RO
 
 A lightweight MVP that detects Ragnarok Global Zero boss announcements, tracks respawn timers, and monitors WoE castle-control announcements.
 
@@ -13,7 +13,7 @@ That's it. Click buttons and watch bosses.
 
 ### Sharing with a friend
 
-This is the private test repository. After the owner invites you on GitHub, clone it and start the app:
+This is the public repository. Clone it and start the app:
 
 ```bash
 git clone https://github.com/maq-001/boss-timer.git

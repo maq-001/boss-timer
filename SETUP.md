@@ -1,4 +1,4 @@
-# Boss Respawn Timer - Setup Guide
+# MaqTools-RO - Setup Guide
 
 ## Prerequisites
 

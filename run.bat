@@ -1,5 +1,5 @@
 @echo off
-REM Boss Respawn Timer - Launcher
+REM MaqTools-RO - Launcher
 REM Make sure Python is in PATH and all dependencies are installed
 cd /d "%~dp0"
 

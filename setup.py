@@ -1,5 +1,5 @@
 """
-Setup script to install dependencies for Boss Respawn Timer
+Setup script to install dependencies for MaqTools-RO
 Run this once: python setup.py
 """
 

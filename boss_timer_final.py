@@ -424,7 +424,7 @@ class WindowFinder:
 class BossRespawnTimer:
     def __init__(self, root):
         self.root = root
-        self.root.title("Boss Respawn Timer - Ragnarok Global Zero")
+        self.root.title("MaqTools-RO - Ragnarok Boss Timer")
         width, height = fit_window_to_screen(
             self.root.winfo_screenwidth(),
             self.root.winfo_screenheight(),
