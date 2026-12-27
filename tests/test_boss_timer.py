@@ -539,23 +539,26 @@ class AnnouncementDetectionTests(unittest.TestCase):
         )
         self.assertIsNone(parse_woe_announcement("Guild [Monk] is attacking Holy Shadow"))
 
-    def test_woe_event_list_deduplicates_visible_banner_and_keeps_latest_first(self):
+    def test_woe_table_tracks_current_guild_per_castle(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.last_woe_event = None
         app.last_woe_detection_time = None
+        app.woe_castles = {}
         app.woe_status = Mock()
         app.woe_tree = FakeTree()
 
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
+        app.log_woe_event("Guardians", "Holy Shadow", "Greenwood Lake")
         app.log_woe_event("Guardians", "WoE Castle", "Prontera")
 
         self.assertEqual(len(app.woe_tree.rows), 2)
+        holy_shadow_id = app.woe_castles[("Holy Shadow", "Greenwood Lake")]
         self.assertEqual(
-            app.woe_tree.rows[app.woe_tree.order[0]][1:],
-            ("Guardians", "WoE Castle", "Prontera"),
+            app.woe_tree.rows[holy_shadow_id],
+            ("Holy Shadow (Greenwood Lake)", "Guardians"),
         )
-        self.assertEqual(app.woe_status.configure.call_count, 2)
+        self.assertEqual(app.woe_status.configure.call_count, 3)
 
 
 class CaptureFallbackTests(unittest.TestCase):

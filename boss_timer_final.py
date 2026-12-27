@@ -347,6 +347,7 @@ class BossRespawnTimer:
         self.last_detection_time = None
         self.last_woe_event = None
         self.last_woe_detection_time = None
+        self.woe_castles = {}
         self.detected_character = None
         
         self.load_data()
@@ -403,6 +404,21 @@ class BossRespawnTimer:
         style.configure("TButton", font=("Arial", 9))
         style.configure("Treeview", font=("Arial", 9), rowheight=26)
         style.configure("Treeview.Heading", font=("Arial", 9, "bold"), padding=(4, 2))
+        style.configure(
+            "WoE.Treeview",
+            background="#17212b",
+            foreground="#e8edf0",
+            fieldbackground="#17212b",
+            rowheight=38,
+            font=("Segoe UI", 10),
+        )
+        style.configure(
+            "WoE.Treeview.Heading",
+            background="#283744",
+            foreground="#efc968",
+            font=("Segoe UI", 9, "bold"),
+            padding=(8, 8),
+        )
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True)
@@ -526,13 +542,19 @@ class BossRespawnTimer:
         woe_frame.pack(fill=tk.BOTH, expand=True)
         ttk.Label(
             woe_frame,
-            text="WoE Castle Control",
-            font=("Arial", 11, "bold"),
-        ).pack(anchor=tk.W, pady=(0, 4))
+            text="CASTLE CONTROL",
+            font=("Segoe UI", 15, "bold"),
+            foreground="#b28a37",
+        ).pack(anchor=tk.W, pady=(4, 2))
+        ttk.Label(
+            woe_frame,
+            text="Current guild ownership",
+            font=("Segoe UI", 9),
+        ).pack(anchor=tk.W, pady=(0, 10))
         self.woe_status = ttk.Label(
             woe_frame,
-            text="Waiting for a castle-control announcement",
-            foreground="orange",
+            text="No castles detected · Start monitoring from Boss Timers",
+            foreground="#777777",
             wraplength=560,
             justify=tk.LEFT,
         )
@@ -543,19 +565,16 @@ class BossRespawnTimer:
         woe_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.woe_tree = ttk.Treeview(
             woe_table_frame,
-            columns=("Time", "Guild", "Castle", "Location"),
+            columns=("Castle", "Current Guild"),
             show="headings",
+            style="WoE.Treeview",
             yscrollcommand=woe_scroll.set,
         )
         woe_scroll.config(command=self.woe_tree.yview)
-        for column, title, width in (
-            ("Time", "Detected", 90),
-            ("Guild", "Guild", 150),
-            ("Castle", "Castle", 150),
-            ("Location", "Location", 170),
-        ):
-            self.woe_tree.heading(column, text=title)
-            self.woe_tree.column(column, width=width, minwidth=70, anchor=tk.W)
+        self.woe_tree.heading("Castle", text="CASTLE")
+        self.woe_tree.heading("Current Guild", text="CURRENT GUILD")
+        self.woe_tree.column("Castle", width=300, minwidth=150, anchor=tk.W, stretch=True)
+        self.woe_tree.column("Current Guild", width=240, minwidth=140, anchor=tk.W, stretch=True)
         self.woe_tree.pack(fill=tk.BOTH, expand=True)
         ttk.Label(
             woe_frame,
@@ -976,18 +995,25 @@ class BossRespawnTimer:
 
         self.last_woe_event = event
         self.last_woe_detection_time = now
+        castle_key = (castle, location)
+        castle_label = f"{castle} ({location})"
+        item_id = self.woe_castles.get(castle_key)
+        values = (castle_label, guild)
+        if item_id is None:
+            self.woe_castles[castle_key] = self.woe_tree.insert(
+                "",
+                tk.END,
+                values=values,
+            )
+        else:
+            self.woe_tree.item(item_id, values=values)
         self.woe_status.configure(
-            text=f"{guild} took control of {castle} in {location} at {now:%H:%M:%S}",
+            text=(
+                f"{len(self.woe_castles)} castles tracked"
+                f" · Updated {now:%H:%M:%S}"
+            ),
             foreground="green",
         )
-        self.woe_tree.insert(
-            "",
-            0,
-            values=(now.strftime("%H:%M:%S"), guild, castle, location),
-        )
-        children = self.woe_tree.get_children()
-        if len(children) > 100:
-            self.woe_tree.delete(children[-1])
     
     def log_boss_kill(self, boss_name, map_type):
         """Log a boss kill"""
