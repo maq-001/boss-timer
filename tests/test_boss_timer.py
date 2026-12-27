@@ -360,9 +360,34 @@ class CharacterOcrTests(unittest.TestCase):
     def test_corrects_single_character_confusion_for_requested_name(self):
         self.assertEqual(normalize_character_ocr("SocS0Imimimigs"), "minimigs")
 
-    def test_keeps_other_ocr_text_and_handles_empty_input(self):
-        self.assertEqual(normalize_character_ocr("Adventurer"), "Adventurer")
+    def test_rejects_unrelated_overlay_text_and_empty_input(self):
+        self.assertIsNone(normalize_character_ocr("Information"))
+        self.assertIsNone(normalize_character_ocr("Adventurer"))
         self.assertIsNone(normalize_character_ocr(""))
+
+    def test_retries_at_higher_scale_for_noisy_expected_name(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        crop = Image.new("RGB", (98, 16), color=(128, 128, 128))
+        with patch(
+            "boss_timer_final.pytesseract.image_to_string",
+            side_effect=["Cyectninincs", "Bveonminimigs 7"],
+        ) as ocr:
+            result = app.extract_text(crop)
+
+        self.assertEqual(result, "minimigs")
+        self.assertEqual(ocr.call_count, 2)
+        self.assertEqual(ocr.call_args_list[0].args[0].shape[:2], (64, 392))
+        self.assertEqual(ocr.call_args_list[1].args[0].shape[:2], (128, 784))
+        self.assertIn(128, np.unique(ocr.call_args_list[0].args[0]))
+
+    def test_does_not_return_overlay_text_after_retries(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        crop = Image.new("RGB", (98, 16))
+        with patch(
+            "boss_timer_final.pytesseract.image_to_string",
+            return_value="Information",
+        ):
+            self.assertIsNone(app.extract_text(crop))
 
 
 class ResponsiveUiTests(unittest.TestCase):

@@ -232,7 +232,7 @@ def normalize_character_ocr(text):
                 and SequenceMatcher(None, candidate, expected_name).ratio() >= 0.85
             ):
                 return expected_name
-    return text.strip() or None
+    return None
 
 
 def announcement_region_for_window(geometry):
@@ -766,27 +766,28 @@ class BossRespawnTimer:
         self.monitor_btn.config(text="2. Start Monitoring")
     
     def extract_text(self, img):
-        """Extract text using OCR"""
+        """Recognize the configured character name without accepting overlay text."""
         img_np = np.array(img)
         gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
 
-        _, binary = cv2.threshold(gray, 120, 255, cv2.THRESH_BINARY)
-        enlarged = cv2.resize(
-            binary,
-            None,
-            fx=4,
-            fy=4,
-            interpolation=cv2.INTER_CUBIC,
+        config = (
+            "--psm 7 --oem 3 "
+            "-c tessedit_char_whitelist="
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
         )
-        text = pytesseract.image_to_string(
-            enlarged,
-            config=(
-                "--psm 7 --oem 3 "
-                "-c tessedit_char_whitelist="
-                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
-            ),
-        )
-        return normalize_character_ocr(text)
+        for scale in (4, 8):
+            enlarged = cv2.resize(
+                gray,
+                None,
+                fx=scale,
+                fy=scale,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            text = pytesseract.image_to_string(enlarged, config=config)
+            character_name = normalize_character_ocr(text)
+            if character_name:
+                return character_name
+        return None
     
     def detect_announcement(self, img):
         """Detect a wrapped gold boss banner and OCR its text."""
