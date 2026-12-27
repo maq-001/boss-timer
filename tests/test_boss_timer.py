@@ -54,9 +54,12 @@ class FakeTree:
         self.updates.append((item_id, values))
         return item_id
 
-    def item(self, item_id, values):
-        self.rows[item_id] = values
-        self.updates.append((item_id, values))
+    def item(self, item_id, option=None, values=None):
+        if values is not None:
+            self.rows[item_id] = values
+            self.updates.append((item_id, values))
+        elif option == "values":
+            return self.rows[item_id]
 
     def move(self, item_id, parent, index):
         self.order.remove(item_id)
@@ -549,16 +552,37 @@ class AnnouncementDetectionTests(unittest.TestCase):
 
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
-        app.log_woe_event("Guardians", "Holy Shadow", "Greenwood Lake")
+        app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lab")
+        app.log_woe_event("Guardians", "Holy Shadow", "Greenwood Lab")
         app.log_woe_event("Guardians", "WoE Castle", "Prontera")
 
         self.assertEqual(len(app.woe_tree.rows), 2)
-        holy_shadow_id = app.woe_castles[("Holy Shadow", "Greenwood Lake")]
+        holy_shadow_id = app.woe_castles["holyshadow"]
         self.assertEqual(
             app.woe_tree.rows[holy_shadow_id],
-            ("Holy Shadow (Greenwood Lake)", "Guardians"),
+            ("Holy Shadow", "Guardians"),
         )
         self.assertEqual(app.woe_status.configure.call_count, 3)
+
+    def test_woe_table_coalesces_clear_ocr_variants_of_unique_castle_names(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.last_woe_event = None
+        app.last_woe_detection_time = None
+        app.woe_castles = {}
+        app.woe_status = Mock()
+        app.woe_tree = FakeTree()
+
+        app.log_woe_event("Guild A", "Scarlet Palace", "Greenwood Lake")
+        app.log_woe_event("Guild B", "Scar 7 lace", "Greenwood Lab")
+        app.log_woe_event("Guild C", "Skaqul", "Valkyrie Realm")
+
+        self.assertEqual(len(app.woe_tree.rows), 2)
+        scarlet_id = app.woe_castles["scarletpalace"]
+        self.assertEqual(
+            app.woe_tree.rows[scarlet_id],
+            ("Scarlet Palace", "Guild B"),
+        )
+        self.assertIn("skaqul", app.woe_castles)
 
 
 class CaptureFallbackTests(unittest.TestCase):

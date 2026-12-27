@@ -982,8 +982,32 @@ class BossRespawnTimer:
 
         return None
 
-    def log_woe_event(self, guild, castle, location):
-        event = (guild, castle, location)
+    def log_woe_event(self, guild, castle, _location):
+        normalized_castle = "".join(
+            character.casefold() for character in castle if character.isalnum()
+        )
+        castle_key = normalized_castle
+        if len(normalized_castle) >= 9:
+            similar_castle = max(
+                self.woe_castles,
+                key=lambda known: SequenceMatcher(
+                    None,
+                    normalized_castle,
+                    known,
+                ).ratio(),
+                default=None,
+            )
+            if (
+                similar_castle
+                and SequenceMatcher(
+                    None,
+                    normalized_castle,
+                    similar_castle,
+                ).ratio() >= 0.72
+            ):
+                castle_key = similar_castle
+
+        event = (guild, castle_key)
         now = datetime.now()
         if (
             event == self.last_woe_event
@@ -995,18 +1019,24 @@ class BossRespawnTimer:
 
         self.last_woe_event = event
         self.last_woe_detection_time = now
-        castle_key = (castle, location)
-        castle_label = f"{castle} ({location})"
         item_id = self.woe_castles.get(castle_key)
-        values = (castle_label, guild)
         if item_id is None:
             self.woe_castles[castle_key] = self.woe_tree.insert(
                 "",
                 tk.END,
-                values=values,
+                values=(castle, guild),
             )
         else:
-            self.woe_tree.item(item_id, values=values)
+            existing_values = self.woe_tree.item(item_id, "values")
+            existing_name = existing_values[0]
+            if sum(character.isalpha() for character in castle) > sum(
+                character.isalpha() for character in existing_name
+            ):
+                existing_name = castle
+            self.woe_tree.item(
+                item_id,
+                values=(existing_name, guild),
+            )
         self.woe_status.configure(
             text=(
                 f"{len(self.woe_castles)} castles tracked"
