@@ -87,6 +87,15 @@ The queue orders respawns by timing priority; it does not provide map navigation
 | Normal 175-minute and PK 115-minute durations | ✅ |
 | Reads selected-window frames only (no memory access or injection) | ✅ |
 
+### Current RO:ZG WoE castles
+
+The current open-castle list is canonicalized against the [RO:ZG WoE overview](https://roz.prontera.info/woe) and its [latest war report](https://roz.prontera.info/woe/wars/eu-skadi/2026-12-02):
+
+- **Prontera · Valkyrie Realm:** Kriemhild, Swanhild, Fadhgridh, Skoegul, Gondul
+- **Payon · Greenwood Lake:** Bright Arbor, Sacred Palace, Holy Shadow, Scarlet Palace, Bamboo Groove Hill
+
+The source lists these 10 as open and 10 others as not yet open. OCR variants of listed names are normalized to the canonical spelling; unrecognized names remain visible as read.
+
 ## System Check
 
 Dependencies are installed by `python setup.py`; Tesseract OCR must also be installed separately (see below).

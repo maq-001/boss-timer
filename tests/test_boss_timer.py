@@ -19,9 +19,11 @@ from boss_timer_final import (
     make_kill_record,
     migrate_kill_log,
     normalize_character_ocr,
+    normalize_woe_castle_name,
     parse_kill_record,
     parse_woe_announcement,
     timer_display_values,
+    WOE_CASTLE_NAMES,
 )
 from window_capture import WindowGeometry, capture_frame_region
 
@@ -542,6 +544,17 @@ class AnnouncementDetectionTests(unittest.TestCase):
         )
         self.assertIsNone(parse_woe_announcement("Guild [Monk] is attacking Holy Shadow"))
 
+    def test_open_woe_castle_names_and_ocr_variants_are_canonicalized(self):
+        self.assertEqual(len(WOE_CASTLE_NAMES), 10)
+        for castle in WOE_CASTLE_NAMES:
+            with self.subTest(castle=castle):
+                self.assertEqual(normalize_woe_castle_name(castle.lower()), castle)
+
+        self.assertEqual(normalize_woe_castle_name("Fadharidh"), "Fadhgridh")
+        self.assertEqual(normalize_woe_castle_name("Skaqul"), "Skoegul")
+        self.assertEqual(normalize_woe_castle_name("Scar 7 lace"), "Scarlet Palace")
+        self.assertEqual(normalize_woe_castle_name("Unknown Fortress"), "Unknown Fortress")
+
     def test_woe_table_tracks_current_guild_per_castle(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.last_woe_event = None
@@ -582,7 +595,7 @@ class AnnouncementDetectionTests(unittest.TestCase):
             app.woe_tree.rows[scarlet_id],
             ("Scarlet Palace", "Guild B"),
         )
-        self.assertIn("skaqul", app.woe_castles)
+        self.assertIn("skoegul", app.woe_castles)
 
 
 class CaptureFallbackTests(unittest.TestCase):

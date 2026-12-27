@@ -49,6 +49,43 @@ RESPAWN_TIMES = {
 }
 MAP_TYPES = tuple(RESPAWN_TIMES)
 UNPARSED_LEGACY_RECORD = "_legacy_unparsed"
+WOE_CASTLE_NAMES = (
+    "Kriemhild",
+    "Swanhild",
+    "Fadhgridh",
+    "Skoegul",
+    "Gondul",
+    "Bright Arbor",
+    "Sacred Palace",
+    "Holy Shadow",
+    "Scarlet Palace",
+    "Bamboo Groove Hill",
+)
+
+
+def normalize_woe_castle_name(name):
+    normalized_name = "".join(
+        character.casefold() for character in name if character.isalnum()
+    )
+    if not normalized_name:
+        return name.strip()
+
+    matches = sorted(
+        (
+            SequenceMatcher(
+                None,
+                normalized_name,
+                "".join(character.casefold() for character in candidate if character.isalnum()),
+            ).ratio(),
+            candidate,
+        )
+        for candidate in WOE_CASTLE_NAMES
+    )
+    best_score, best_name = matches[-1]
+    next_score = matches[-2][0]
+    if best_score >= 0.6 and best_score - next_score >= 0.05:
+        return best_name
+    return name.strip()
 
 
 def make_kill_record(kill_time, map_type):
@@ -983,30 +1020,10 @@ class BossRespawnTimer:
         return None
 
     def log_woe_event(self, guild, castle, _location):
-        normalized_castle = "".join(
+        castle = normalize_woe_castle_name(castle)
+        castle_key = "".join(
             character.casefold() for character in castle if character.isalnum()
         )
-        castle_key = normalized_castle
-        if len(normalized_castle) >= 9:
-            similar_castle = max(
-                self.woe_castles,
-                key=lambda known: SequenceMatcher(
-                    None,
-                    normalized_castle,
-                    known,
-                ).ratio(),
-                default=None,
-            )
-            if (
-                similar_castle
-                and SequenceMatcher(
-                    None,
-                    normalized_castle,
-                    similar_castle,
-                ).ratio() >= 0.72
-            ):
-                castle_key = similar_castle
-
         event = (guild, castle_key)
         now = datetime.now()
         if (
