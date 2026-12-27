@@ -1,6 +1,6 @@
 # Boss Respawn Timer - Ragnarok Global Zero
 
-A lightweight MVP that detects Ragnarok Global Zero boss announcements and tracks respawn timers.
+A lightweight MVP that detects Ragnarok Global Zero boss announcements, tracks respawn timers, and monitors WoE castle-control announcements.
 
 ## Quick Start
 
@@ -30,8 +30,9 @@ This utility automatically:
 1. **Detects boss kills** - Finds wrapped gold announcements near the top of the selected game window and recognizes both boss name and map type
 2. **Logs boss announcements** - Starts a 175-minute Normal or 115-minute PK/PVP countdown
 3. **Shows a respawn queue** - Lists each recorded Normal or PK timer separately, with the next respawn first
-4. **Shows character-region OCR** - Displays the text read from the upper-left character area
-5. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
+4. **Monitors WoE castles** - Shows guild, castle, and location from castle-control announcements in a separate tab
+5. **Shows character-region OCR** - Displays the text read from the upper-left character area
+6. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
 
 ## Window capture
 
@@ -51,6 +52,7 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 1. Select the Ragnarok client to monitor.
 2. Start monitoring. Character and boss announcement status appear above the timer table.
 3. The queue shows each recorded boss/mode timer on its own row. Ready bosses appear first, then upcoming respawns in chronological order.
+4. Open **WoE Castles** to see detected guild castle-control announcements. The tab uses the same selected-client capture and announcement region; events appear newest-first for the current app run.
 ```
 
 ## Usage - 2 Steps
@@ -80,6 +82,7 @@ The queue orders respawns by timing priority; it does not provide map navigation
 | Live respawn countdown | ✅ |
 | 13 Ragnarok bosses | ✅ |
 | Separate Normal and PK queue entries per boss | ✅ |
+| WoE castle-control monitor tab | ✅ |
 | Persistent kill logs | ✅ |
 | Normal 175-minute and PK 115-minute durations | ✅ |
 | Reads selected-window frames only (no memory access or injection) | ✅ |
@@ -129,6 +132,7 @@ boss-timer/
 ## Safety
 
 - ✅ Screen capture only (like a screenshot)
+- ✅ WoE monitoring reads the same captured announcement image
 - ✅ No game memory access
 - ✅ No code injection
 - ✅ No debuggers

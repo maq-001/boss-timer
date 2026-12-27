@@ -20,6 +20,7 @@ from boss_timer_final import (
     migrate_kill_log,
     normalize_character_ocr,
     parse_kill_record,
+    parse_woe_announcement,
     timer_display_values,
 )
 from window_capture import WindowGeometry, capture_frame_region
@@ -31,6 +32,9 @@ WRAPPED_PVP_ANNOUNCEMENT = (
     "has been defeated by adventurers. The area has\n"
     "regained stability for now."
 )
+WOE_ANNOUNCEMENT = (
+    "Guild [Monk] has taken control of 'Holy Shadow' in [Greenwood Lake]."
+)
 
 
 class FakeTree:
@@ -38,12 +42,15 @@ class FakeTree:
         self.updates = []
         self.moves = []
         self.rows = {}
+        self.order = []
         self.next_id = 1
 
     def insert(self, _parent, _index, values):
         item_id = f"row-{self.next_id}"
         self.next_id += 1
         self.rows[item_id] = values
+        index = _index if isinstance(_index, int) else len(self.order)
+        self.order.insert(index, item_id)
         self.updates.append((item_id, values))
         return item_id
 
@@ -52,10 +59,16 @@ class FakeTree:
         self.updates.append((item_id, values))
 
     def move(self, item_id, parent, index):
+        self.order.remove(item_id)
+        self.order.insert(index, item_id)
         self.moves.append((item_id, parent, index))
 
     def delete(self, item_id):
         del self.rows[item_id]
+        self.order.remove(item_id)
+
+    def get_children(self):
+        return list(self.order)
 
 
 class KillLogTests(unittest.TestCase):
@@ -490,6 +503,59 @@ class AnnouncementDetectionTests(unittest.TestCase):
             ),
             ("Orc Hero", "normal"),
         )
+
+    def test_gold_mask_ocr_reads_woe_announcement_for_shared_routing(self):
+        crop = capture_frame_region(
+            self.make_wrapped_gold_banner(),
+            self.geometry,
+            announcement_region_for_window(self.geometry),
+        )
+        with patch(
+            "boss_timer_final.pytesseract.image_to_string",
+            return_value=WOE_ANNOUNCEMENT,
+        ) as ocr:
+            text = self.app.extract_announcement_text(crop)
+
+        self.assertEqual(text, WOE_ANNOUNCEMENT)
+        self.assertIsNone(self.app.parse_announcement(text))
+        self.assertEqual(
+            parse_woe_announcement(text),
+            ("Monk", "Holy Shadow", "Greenwood Lake"),
+        )
+        ocr.assert_called_once()
+
+    def test_woe_parser_accepts_wrapped_sample_and_rejects_non_control_text(self):
+        wrapped = "Guild [Monk]\nhas taken control of 'Holy Shadow'\nin [Greenwood Lake]."
+        self.assertEqual(
+            parse_woe_announcement(wrapped),
+            ("Monk", "Holy Shadow", "Greenwood Lake"),
+        )
+        self.assertEqual(
+            parse_woe_announcement(
+                "Guild (Manki] has taken control of \ufffdHoly Shadow\ufffd "
+                "in [Greenwood Lake]."
+            ),
+            ("Manki", "Holy Shadow", "Greenwood Lake"),
+        )
+        self.assertIsNone(parse_woe_announcement("Guild [Monk] is attacking Holy Shadow"))
+
+    def test_woe_event_list_deduplicates_visible_banner_and_keeps_latest_first(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.last_woe_event = None
+        app.last_woe_detection_time = None
+        app.woe_status = Mock()
+        app.woe_tree = FakeTree()
+
+        app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
+        app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
+        app.log_woe_event("Guardians", "WoE Castle", "Prontera")
+
+        self.assertEqual(len(app.woe_tree.rows), 2)
+        self.assertEqual(
+            app.woe_tree.rows[app.woe_tree.order[0]][1:],
+            ("Guardians", "WoE Castle", "Prontera"),
+        )
+        self.assertEqual(app.woe_status.configure.call_count, 2)
 
 
 class CaptureFallbackTests(unittest.TestCase):

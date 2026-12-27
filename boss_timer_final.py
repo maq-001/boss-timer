@@ -235,6 +235,63 @@ def normalize_character_ocr(text):
     return None
 
 
+def parse_woe_announcement(text):
+    if not text:
+        return None
+
+    guild_match = re.search(
+        r"\bguild\s*[\[(](?P<guild>[^\]\)]+)[\]\)]",
+        text,
+        re.IGNORECASE,
+    )
+    if not guild_match:
+        return None
+
+    announcement_tail = text[guild_match.end():]
+    source_positions = []
+    compact_tail = []
+    for index, character in enumerate(announcement_tail):
+        if character.isalnum():
+            compact_tail.append(character.casefold())
+            source_positions.append(index)
+
+    compact_tail = "".join(compact_tail)
+    phrase_start = compact_tail.find("has")
+    expected_phrase = "hastakencontrolof"
+    if phrase_start < 0:
+        return None
+
+    best_match = None
+    for length in range(len(expected_phrase) - 3, len(expected_phrase) + 4):
+        candidate = compact_tail[phrase_start:phrase_start + length]
+        similarity = SequenceMatcher(None, candidate, expected_phrase).ratio()
+        if best_match is None or similarity > best_match[0]:
+            best_match = (similarity, length)
+    if best_match is None or best_match[0] < 0.8:
+        return None
+
+    phrase_end = phrase_start + best_match[1]
+    if phrase_end <= phrase_start or phrase_end > len(source_positions):
+        return None
+    remaining = announcement_tail[source_positions[phrase_end - 1] + 1:]
+    location_match = re.search(
+        r"in\s*\[(?P<location>[^\]]+)\]",
+        remaining,
+        re.IGNORECASE,
+    )
+    if not location_match:
+        return None
+
+    guild = guild_match.group("guild").strip()
+    castle = remaining[:location_match.start()].strip(
+        " \t\r\n'\"“”‘’[]():-\ufffd"
+    )
+    location = location_match.group("location").strip(" \t\r\n\ufffd")
+    if not guild or not castle or not location:
+        return None
+    return guild, castle, location
+
+
 def announcement_region_for_window(geometry):
     logical_width = geometry.logical_bounds[2] - geometry.logical_bounds[0]
     logical_height = geometry.logical_bounds[3] - geometry.logical_bounds[1]
@@ -288,6 +345,8 @@ class BossRespawnTimer:
         self.monitoring = False
         self.last_detected_timer = None
         self.last_detection_time = None
+        self.last_woe_event = None
+        self.last_woe_detection_time = None
         self.detected_character = None
         
         self.load_data()
@@ -345,7 +404,14 @@ class BossRespawnTimer:
         style.configure("Treeview", font=("Arial", 9), rowheight=26)
         style.configure("Treeview.Heading", font=("Arial", 9, "bold"), padding=(4, 2))
 
-        step1_frame = ttk.LabelFrame(self.root, text="STEP 1: Select Window", padding=7)
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill=tk.BOTH, expand=True)
+        self.boss_tab = ttk.Frame(self.notebook)
+        self.woe_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.boss_tab, text="Boss Timers")
+        self.notebook.add(self.woe_tab, text="WoE Castles")
+
+        step1_frame = ttk.LabelFrame(self.boss_tab, text="STEP 1: Select Window", padding=7)
         step1_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
         self.select_button = ttk.Button(
             step1_frame,
@@ -370,7 +436,7 @@ class BossRespawnTimer:
             pady=(3, 0),
         )
 
-        step2_frame = ttk.LabelFrame(self.root, text="STEP 2: Start Monitoring", padding=7)
+        step2_frame = ttk.LabelFrame(self.boss_tab, text="STEP 2: Start Monitoring", padding=7)
         step2_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
         btn2_frame = ttk.Frame(step2_frame)
         btn2_frame.pack(fill=tk.X)
@@ -392,7 +458,7 @@ class BossRespawnTimer:
         )
         self.monitoring_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=7)
 
-        info_frame = ttk.LabelFrame(self.root, text="Detection Status", padding=4)
+        info_frame = ttk.LabelFrame(self.boss_tab, text="Detection Status", padding=4)
         info_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
         grid_frame = ttk.Frame(info_frame)
         grid_frame.pack(fill=tk.X)
@@ -420,7 +486,7 @@ class BossRespawnTimer:
         grid_frame.columnconfigure(3, weight=1)
 
         table_frame = ttk.LabelFrame(
-            self.root,
+            self.boss_tab,
             text="Respawn Queue (ready first, earliest next)",
             padding=4,
         )
@@ -456,6 +522,49 @@ class BossRespawnTimer:
 
         self.tree_items = {}
 
+        woe_frame = ttk.Frame(self.woe_tab, padding=8)
+        woe_frame.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            woe_frame,
+            text="WoE Castle Control",
+            font=("Arial", 11, "bold"),
+        ).pack(anchor=tk.W, pady=(0, 4))
+        self.woe_status = ttk.Label(
+            woe_frame,
+            text="Waiting for a castle-control announcement",
+            foreground="orange",
+            wraplength=560,
+            justify=tk.LEFT,
+        )
+        self.woe_status.pack(fill=tk.X, anchor=tk.W, pady=(0, 6))
+        woe_table_frame = ttk.Frame(woe_frame)
+        woe_table_frame.pack(fill=tk.BOTH, expand=True)
+        woe_scroll = ttk.Scrollbar(woe_table_frame, orient=tk.VERTICAL)
+        woe_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.woe_tree = ttk.Treeview(
+            woe_table_frame,
+            columns=("Time", "Guild", "Castle", "Location"),
+            show="headings",
+            yscrollcommand=woe_scroll.set,
+        )
+        woe_scroll.config(command=self.woe_tree.yview)
+        for column, title, width in (
+            ("Time", "Detected", 90),
+            ("Guild", "Guild", 150),
+            ("Castle", "Castle", 150),
+            ("Location", "Location", 170),
+        ):
+            self.woe_tree.heading(column, text=title)
+            self.woe_tree.column(column, width=width, minwidth=70, anchor=tk.W)
+        self.woe_tree.pack(fill=tk.BOTH, expand=True)
+        ttk.Label(
+            woe_frame,
+            text="Updates use the same selected-client capture as boss monitoring; no game memory is read.",
+            font=("Arial", 8),
+            wraplength=560,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, anchor=tk.W, pady=(6, 0))
+
         self.root.bind("<Configure>", self._resize_ui_to_window)
         self.root.after_idle(self._resize_ui_to_window)
 
@@ -469,6 +578,9 @@ class BossRespawnTimer:
         self.window_label.configure(wraplength=label_width)
         self.monitoring_label.configure(
             wraplength=max(160, self.root.winfo_width() - self.monitor_btn.winfo_width() - 48)
+        )
+        self.woe_status.configure(
+            wraplength=max(240, self.woe_tab.winfo_width() - 32)
         )
 
         tree_width = max(405, self.tree.winfo_width() - 2)
@@ -741,7 +853,8 @@ class BossRespawnTimer:
                         lambda n=char_name: self.char_label.config(text=n, foreground="green"),
                     )
 
-                boss_info = self.detect_announcement(announce_img)
+                announcement_text = self.extract_announcement_text(announce_img)
+                boss_info = self.parse_announcement(announcement_text or "")
                 if boss_info:
                     boss_name, map_type = boss_info
                     self.root.after(
@@ -752,6 +865,13 @@ class BossRespawnTimer:
                         ),
                     )
                     self.log_boss_kill(boss_name, map_type)
+
+                woe_info = parse_woe_announcement(announcement_text)
+                if woe_info:
+                    self.root.after(
+                        0,
+                        lambda event=woe_info: self.log_woe_event(*event),
+                    )
 
                 time.sleep(0.5)
         except Exception as e:
@@ -791,6 +911,10 @@ class BossRespawnTimer:
     
     def detect_announcement(self, img):
         """Detect a wrapped gold boss banner and OCR its text."""
+        return self.parse_announcement(self.extract_announcement_text(img) or "")
+
+    def extract_announcement_text(self, img):
+        """OCR the gold announcement region once for all announcement types."""
         img_np = np.array(img)
         img_hsv = cv2.cvtColor(img_np, cv2.COLOR_RGB2HSV)
 
@@ -799,6 +923,14 @@ class BossRespawnTimer:
         mask = cv2.inRange(img_hsv, lower_gold, upper_gold)
         if cv2.countNonZero(mask) < 80:
             return None
+
+        text_mask = cv2.inRange(
+            img_hsv,
+            np.array([18, 180, 150]),
+            np.array([36, 255, 255]),
+        )
+        if cv2.countNonZero(text_mask) >= 80:
+            mask = text_mask
 
         enlarged = cv2.resize(
             mask,
@@ -812,7 +944,7 @@ class BossRespawnTimer:
         if not text.strip():
             return None
 
-        return self.parse_announcement(text)
+        return text
     
     def parse_announcement(self, text):
         """Identify a boss and map mode from wrapped announcement text."""
@@ -830,6 +962,32 @@ class BossRespawnTimer:
                 return (boss, map_type)
 
         return None
+
+    def log_woe_event(self, guild, castle, location):
+        event = (guild, castle, location)
+        now = datetime.now()
+        if (
+            event == self.last_woe_event
+            and self.last_woe_detection_time
+            and (now - self.last_woe_detection_time).total_seconds() < 10
+        ):
+            self.last_woe_detection_time = now
+            return
+
+        self.last_woe_event = event
+        self.last_woe_detection_time = now
+        self.woe_status.configure(
+            text=f"{guild} took control of {castle} in {location} at {now:%H:%M:%S}",
+            foreground="green",
+        )
+        self.woe_tree.insert(
+            "",
+            0,
+            values=(now.strftime("%H:%M:%S"), guild, castle, location),
+        )
+        children = self.woe_tree.get_children()
+        if len(children) > 100:
+            self.woe_tree.delete(children[-1])
     
     def log_boss_kill(self, boss_name, map_type):
         """Log a boss kill"""
