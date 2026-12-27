@@ -67,9 +67,12 @@ The app uses Windows Graphics Capture for the selected game HWND when available,
 The picker includes smaller client windows and reports their display, physical bounds, display resolution, and DPI when a row is selected. The timer window adapts to the current screen, wraps long client/status labels, and keeps timer rows readable with scrolling on shorter screens.
 
 4. **View Timers**
-   - Each boss has separate Normal respawn/time-left and PK respawn/time-left values
+   - Each recorded Normal or PK timer appears on its own queue row
    - Normal timers are 175 minutes; PK/PVP timers are 115 minutes
-   - Ready bosses appear first, followed by the soonest respawn
+   - Ready timers appear first; upcoming timers are ordered earliest-first and labeled NEXT, AFTER, then by rank
+   - Respawn time is shown as local HH:MM and remaining time as H:MM; modes with no recorded kill are hidden
+
+The queue shows timing priority, not map navigation.
 
 An existing `data/kill_log.json` is migrated on startup: the last kill and map type are retained, the respawn time is recalculated for the new duration, and the file is atomically replaced. If the JSON cannot be read, startup reports the error and leaves the original file untouched.
 

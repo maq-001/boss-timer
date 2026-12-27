@@ -14,6 +14,7 @@ from boss_timer_final import (
     BossRespawnTimer,
     RESPAWN_TIMES,
     announcement_region_for_window,
+    build_respawn_queue,
     fit_window_to_screen,
     make_kill_record,
     migrate_kill_log,
@@ -36,52 +37,74 @@ class FakeTree:
     def __init__(self):
         self.updates = []
         self.moves = []
+        self.rows = {}
+        self.next_id = 1
+
+    def insert(self, _parent, _index, values):
+        item_id = f"row-{self.next_id}"
+        self.next_id += 1
+        self.rows[item_id] = values
+        self.updates.append((item_id, values))
+        return item_id
 
     def item(self, item_id, values):
+        self.rows[item_id] = values
         self.updates.append((item_id, values))
 
     def move(self, item_id, parent, index):
         self.moves.append((item_id, parent, index))
 
+    def delete(self, item_id):
+        del self.rows[item_id]
+
 
 class KillLogTests(unittest.TestCase):
-    def make_app(self, timers):
+    def make_app(self, timers, bosses=None):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.kill_log = {"Amon Ra": timers}
-        app.tree_items = {"Amon Ra": "row-1"}
+        app.bosses = bosses or ["Amon Ra"]
+        app.tree_items = {}
         app.tree = FakeTree()
+        app.queue_status = Mock()
         return app
 
-    def test_incomplete_persisted_record_is_ignored_and_preserved(self):
+    def test_incomplete_persisted_record_is_hidden_and_preserved(self):
         record = {"respawn_time": "2999-01-01T00:00:00"}
         app = self.make_app({"normal": record})
 
-        app.update_tree_item("Amon Ra")
+        app.refresh_respawn_queue()
 
         self.assertEqual(app.kill_log["Amon Ra"]["normal"], record)
-        self.assertEqual(
-            app.tree.updates,
-            [("row-1", ("Amon Ra", "Never", "Never", "Never", "Never"))],
-        )
+        self.assertEqual(app.tree.rows, {})
+        app.queue_status.configure.assert_called_once_with(text="No recorded respawns")
 
-    def test_valid_record_still_updates_timer_row(self):
+    def test_refresh_renders_one_row_per_recorded_mode(self):
         now = datetime.now()
-        record = make_kill_record(now, "normal")
-        app = self.make_app({"normal": record})
+        normal_record = make_kill_record(now, "normal")
+        pk_record = make_kill_record(now, "pk")
+        app = self.make_app({"normal": normal_record, "pk": pk_record})
 
-        app.update_tree_item("Amon Ra")
+        app.refresh_respawn_queue()
 
-        self.assertEqual(len(app.tree.updates), 1)
-        values = app.tree.updates[0][1]
-        expected = datetime.fromisoformat(record["respawn_time"])
-        self.assertEqual(values[0], "Amon Ra")
         self.assertEqual(
-            values[1],
-            expected.strftime("%Y-%m-%d %H:%M"),
+            set(app.tree_items),
+            {("Amon Ra", "normal"), ("Amon Ra", "pk")},
         )
-        self.assertRegex(values[2], r"^\d+h \d+m \d+s$")
-        self.assertEqual(values[3], "Never")
-        self.assertEqual(values[4], "Never")
+        values = list(app.tree.rows.values())
+        self.assertIn(
+            ("AFTER", "Amon Ra", "Normal", normal_record["respawn_time"][11:16], "2:55"),
+            values,
+        )
+        self.assertIn(
+            ("NEXT", "Amon Ra", "PK", pk_record["respawn_time"][11:16], "1:55"),
+            values,
+        )
+        app.refresh_respawn_queue()
+        self.assertEqual(len(app.tree.rows), 2)
+        self.assertEqual(
+            app.queue_status.configure.call_args.kwargs["text"],
+            "0 ready | 2 upcoming",
+        )
 
     def test_normal_and_pk_kills_use_separate_exact_duration_records(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
@@ -240,50 +263,64 @@ class KillLogTests(unittest.TestCase):
 
         self.assertEqual(
             timer_display_values(normal_record, "normal", now),
-            ((now - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M"), "READY"),
+            ("11:59", "0:00"),
         )
         self.assertEqual(
             timer_display_values(pk_record, "pk", now),
-            ((now + timedelta(minutes=115)).strftime("%Y-%m-%d %H:%M"), "1h 55m 0s"),
+            ("13:55", "1:55"),
         )
 
-    def test_both_timer_columns_show_separate_respawns_and_countdowns(self):
-        now = datetime.now()
-        normal_record = make_kill_record(
-            now - timedelta(minutes=176),
-            "normal",
-        )
-        pk_record = make_kill_record(now - timedelta(minutes=20), "pk")
-        app = self.make_app({"normal": normal_record, "pk": pk_record})
+    def test_positive_countdown_rounds_up_and_expired_countdown_is_zero(self):
+        now = datetime(2026, 1, 1, 12, 0)
+        timer = {
+            "last_kill": now.isoformat(),
+            "respawn_time": (now + timedelta(seconds=1)).isoformat(),
+            "map_type": "pk",
+        }
 
-        app.update_tree_item("Amon Ra")
-
-        values = app.tree.updates[0][1]
-        self.assertEqual(values[1], datetime.fromisoformat(normal_record["respawn_time"]).strftime("%Y-%m-%d %H:%M"))
-        self.assertEqual(values[2], "READY")
+        self.assertEqual(timer_display_values(timer, "pk", now), ("12:00", "0:01"))
         self.assertEqual(
-            values[3],
-            datetime.fromisoformat(pk_record["respawn_time"]).strftime("%Y-%m-%d %H:%M"),
+            timer_display_values(timer, "pk", now + timedelta(seconds=2)),
+            ("12:00", "0:00"),
         )
-        self.assertRegex(values[4], r"^\d+h \d+m \d+s$")
 
-    def test_available_bosses_sort_before_respawning_bosses(self):
-        now = datetime.now()
-        app = BossRespawnTimer.__new__(BossRespawnTimer)
-        app.bosses = ["Baphomet", "Amon Ra"]
-        app.kill_log = {
+    def test_queue_splits_modes_and_orders_ready_then_next_respawns(self):
+        now = datetime(2026, 1, 1, 12, 0)
+        kill_log = {
             "Baphomet": {
                 "normal": make_kill_record(now - timedelta(minutes=176), "normal"),
-            }
+            },
+            "Amon Ra": {
+                "normal": make_kill_record(now - timedelta(minutes=170), "normal"),
+                "pk": make_kill_record(now - timedelta(minutes=100), "pk"),
+            },
+            "Orc Lord": {
+                "pk": make_kill_record(now - timedelta(minutes=100), "pk"),
+            },
+            "Maya": {
+                "normal": make_kill_record(now - timedelta(minutes=155), "normal"),
+            },
+            "Drake": {},
         }
-        app.tree_items = {"Baphomet": "row-1", "Amon Ra": "row-2"}
-        app.tree = FakeTree()
 
-        app.sort_boss_rows()
+        queue = build_respawn_queue(
+            kill_log,
+            ["Maya", "Amon Ra", "Orc Lord", "Baphomet", "Drake"],
+            now,
+        )
 
         self.assertEqual(
-            app.tree.moves,
-            [("row-2", "", 0), ("row-1", "", 1)],
+            [
+                (entry["order"], entry["boss"], entry["mode"], entry["remaining"])
+                for entry in queue
+            ],
+            [
+                ("READY", "Baphomet", "Normal", "0:00"),
+                ("NEXT", "Amon Ra", "Normal", "0:05"),
+                ("AFTER", "Amon Ra", "PK", "0:15"),
+                ("#3", "Orc Lord", "PK", "0:15"),
+                ("#4", "Maya", "Normal", "0:20"),
+            ],
         )
 
     def test_repeated_banner_refreshes_deduplication_window(self):

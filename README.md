@@ -29,7 +29,7 @@ This utility automatically:
 
 1. **Detects boss kills** - Finds wrapped gold announcements near the top of the selected game window and recognizes both boss name and map type
 2. **Logs boss announcements** - Starts a 175-minute Normal or 115-minute PK/PVP countdown
-3. **Shows respawn timers** - Keeps independent Normal and PK countdowns for every boss
+3. **Shows a respawn queue** - Lists each recorded Normal or PK timer separately, with the next respawn first
 4. **Shows character-region OCR** - Displays the text read from the upper-left character area
 5. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
 
@@ -50,7 +50,7 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 ```
 1. Select the Ragnarok client to monitor.
 2. Start monitoring. Character and boss announcement status appear above the timer table.
-3. The table shows both Normal (175-minute) and PK (115-minute) timers for each boss, with ready bosses first and upcoming timers ordered by the nearest respawn.
+3. The queue shows each recorded boss/mode timer on its own row. Ready bosses appear first, then upcoming respawns in chronological order.
 ```
 
 ## Usage - 2 Steps
@@ -66,10 +66,10 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 - Character status shows the OCR text when the selected game region is readable
 - Kill any boss in-game
 - The detected announcement updates only its matching Normal or PK timer
-- The timer counts down from 175 minutes for Normal or 115 minutes for PK/PVP
+- The queue shows `READY`, `NEXT`, `AFTER`, then later respawns; timers with no recorded kill are hidden
+- Respawn time is local `HH:MM`; remaining time is `H:MM` (Normal 2:55, PK 1:55 at full duration)
 
-Both timers remain visible for each boss; a timer with no recorded kill shows **Never**.
-Existing kill logs migrate to the separate mode timers on startup. Kill timestamps and map types are retained, the respawn dates are recalculated to 175/115 minutes for Normal/PK, and unrecognized records are preserved. A malformed JSON file triggers an error instead of being replaced.
+The queue orders respawns by timing priority; it does not provide map navigation. Existing kill logs migrate to the separate mode timers on startup. Kill timestamps and map types are retained, the respawn dates are recalculated to 175/115 minutes for Normal/PK, and unrecognized records are preserved. A malformed JSON file triggers an error instead of being replaced.
 
 ## Features
 
@@ -79,7 +79,7 @@ Existing kill logs migrate to the separate mode timers on startup. Kill timestam
 | Character-region OCR readout | ✅ |
 | Live respawn countdown | ✅ |
 | 13 Ragnarok bosses | ✅ |
-| Separate Normal and PK timer per boss | ✅ |
+| Separate Normal and PK queue entries per boss | ✅ |
 | Persistent kill logs | ✅ |
 | Normal 175-minute and PK 115-minute durations | ✅ |
 | Reads selected-window frames only (no memory access or injection) | ✅ |

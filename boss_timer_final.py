@@ -19,6 +19,7 @@ enable_process_dpi_awareness()
 import tkinter as tk
 from tkinter import ttk, messagebox
 import json
+import math
 import os
 import tempfile
 from difflib import SequenceMatcher
@@ -86,16 +87,86 @@ def timer_display_values(kill_data, map_type, now=None):
         return "Never", "Never"
 
     _, respawn_time, _ = parsed_record
-    if now is None:
-        now = datetime.now(respawn_time.tzinfo) if respawn_time.tzinfo else datetime.now()
+    now = _now_for_timestamp(respawn_time, now)
     time_left = respawn_time - now
-    if time_left.total_seconds() <= 0:
-        time_left_text = "READY"
+    remaining_seconds = time_left.total_seconds()
+    if remaining_seconds <= 0:
+        time_left_text = "0:00"
     else:
-        hours, remainder = divmod(int(time_left.total_seconds()), 3600)
-        minutes, seconds = divmod(remainder, 60)
-        time_left_text = f"{hours}h {minutes}m {seconds}s"
-    return respawn_time.strftime("%Y-%m-%d %H:%M"), time_left_text
+        remaining_minutes = math.ceil(remaining_seconds / 60)
+        hours, minutes = divmod(remaining_minutes, 60)
+        time_left_text = f"{hours}:{minutes:02d}"
+    if respawn_time.tzinfo is not None:
+        respawn_time = respawn_time.astimezone()
+    return respawn_time.strftime("%H:%M"), time_left_text
+
+
+def _now_for_timestamp(timestamp, now=None):
+    if now is None:
+        return datetime.now(timestamp.tzinfo) if timestamp.tzinfo else datetime.now()
+    if timestamp.tzinfo is None and now.tzinfo is not None:
+        return now.astimezone().replace(tzinfo=None)
+    if timestamp.tzinfo is not None and now.tzinfo is None:
+        return now.astimezone(timestamp.tzinfo)
+    return now
+
+
+def build_respawn_queue(kill_log, bosses, now=None):
+    """Build a stable ready-first queue from recorded boss/mode timers."""
+    if now is None:
+        now = datetime.now()
+    entries = []
+    for boss_name in bosses:
+        boss_timers = kill_log.get(boss_name, {})
+        if not isinstance(boss_timers, dict):
+            continue
+        for map_type in MAP_TYPES:
+            record = boss_timers.get(map_type)
+            parsed_record = parse_kill_record(record, map_type)
+            if parsed_record is None:
+                continue
+
+            _, respawn_time, _ = parsed_record
+            remaining_seconds = (
+                respawn_time - _now_for_timestamp(respawn_time, now)
+            ).total_seconds()
+            respawn_text, remaining_text = timer_display_values(
+                record,
+                map_type,
+                now,
+            )
+            entries.append({
+                "boss": boss_name,
+                "map_type": map_type,
+                "mode": "PK" if map_type == "pk" else "Normal",
+                "respawn": respawn_text,
+                "remaining": remaining_text,
+                "ready": remaining_seconds <= 0,
+                "remaining_seconds": remaining_seconds,
+            })
+
+    entries.sort(
+        key=lambda entry: (
+            0 if entry["ready"] else 1,
+            0 if entry["ready"] else entry["remaining_seconds"],
+            entry["boss"].casefold(),
+            entry["map_type"],
+        )
+    )
+
+    upcoming_rank = 0
+    for entry in entries:
+        if entry["ready"]:
+            entry["order"] = "READY"
+            continue
+        upcoming_rank += 1
+        if upcoming_rank == 1:
+            entry["order"] = "NEXT"
+        elif upcoming_rank == 2:
+            entry["order"] = "AFTER"
+        else:
+            entry["order"] = f"#{upcoming_rank}"
+    return entries
 
 
 def _normalize_timer_record(record, map_type):
@@ -271,7 +342,7 @@ class BossRespawnTimer:
         style.configure("TLabel", font=("Arial", 9))
         style.configure("TLabelframe.Label", font=("Arial", 9, "bold"))
         style.configure("TButton", font=("Arial", 9))
-        style.configure("Treeview", font=("Arial", 9), rowheight=22)
+        style.configure("Treeview", font=("Arial", 9), rowheight=26)
         style.configure("Treeview.Heading", font=("Arial", 9, "bold"), padding=(4, 2))
 
         step1_frame = ttk.LabelFrame(self.root, text="STEP 1: Select Window", padding=7)
@@ -350,54 +421,40 @@ class BossRespawnTimer:
 
         table_frame = ttk.LabelFrame(
             self.root,
-            text="Boss Timers: Normal 175m / PK 115m",
+            text="Respawn Queue (ready first, earliest next)",
             padding=4,
         )
         table_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=3)
         scroll = ttk.Scrollbar(table_frame)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.queue_status = ttk.Label(
+            table_frame,
+            text="No recorded respawns",
+            font=("Arial", 8),
+        )
+        self.queue_status.pack(side=tk.TOP, anchor=tk.W, padx=4, pady=(0, 2))
         self.tree = ttk.Treeview(
             table_frame,
-            columns=(
-                "Boss",
-                "Normal Respawn",
-                "Normal Left",
-                "PK Respawn",
-                "PK Left",
-            ),
+            columns=("Order", "Boss", "Mode", "Respawn", "Remaining"),
             height=13,
             yscrollcommand=scroll.set,
         )
         scroll.config(command=self.tree.yview)
         self.tree.heading("#0", text="")
-        self.tree.heading("Boss", text="Boss Name")
-        self.tree.heading("Normal Respawn", text="Normal Respawn")
-        self.tree.heading("Normal Left", text="Normal Left")
-        self.tree.heading("PK Respawn", text="PK Respawn")
-        self.tree.heading("PK Left", text="PK Left")
+        self.tree.heading("Order", text="Order")
+        self.tree.heading("Boss", text="Boss")
+        self.tree.heading("Mode", text="Mode")
+        self.tree.heading("Respawn", text="Respawn")
+        self.tree.heading("Remaining", text="In")
         self.tree.column("#0", width=0, stretch=False)
-        self.tree.column("Boss", width=140, minwidth=75, anchor=tk.W, stretch=True)
-        self.tree.column(
-            "Normal Respawn", width=140, minwidth=90, anchor=tk.CENTER, stretch=True
-        )
-        self.tree.column(
-            "Normal Left", width=110, minwidth=64, anchor=tk.CENTER, stretch=True
-        )
-        self.tree.column(
-            "PK Respawn", width=140, minwidth=90, anchor=tk.CENTER, stretch=True
-        )
-        self.tree.column("PK Left", width=110, minwidth=64, anchor=tk.CENTER, stretch=True)
+        self.tree.column("Order", width=76, minwidth=64, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Boss", width=150, minwidth=105, anchor=tk.W, stretch=True)
+        self.tree.column("Mode", width=75, minwidth=60, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Respawn", width=85, minwidth=70, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Remaining", width=85, minwidth=74, anchor=tk.CENTER, stretch=False)
         self.tree.pack(fill=tk.BOTH, expand=True)
 
         self.tree_items = {}
-        for boss in self.bosses:
-            item_id = self.tree.insert(
-                "",
-                "end",
-                text="",
-                values=(boss, "Never", "Never", "Never", "Never"),
-            )
-            self.tree_items[boss] = item_id
 
         self.root.bind("<Configure>", self._resize_ui_to_window)
         self.root.after_idle(self._resize_ui_to_window)
@@ -415,18 +472,19 @@ class BossRespawnTimer:
         )
 
         tree_width = max(405, self.tree.winfo_width() - 2)
-        boss_width = max(75, int(tree_width * 0.22))
-        normal_next_width = max(90, int(tree_width * 0.22))
-        normal_left_width = max(64, int(tree_width * 0.17))
-        pk_next_width = max(90, int(tree_width * 0.22))
-        pk_left_width = tree_width - (
-            boss_width + normal_next_width + normal_left_width + pk_next_width
+        order_width = max(64, int(tree_width * 0.16))
+        boss_width = max(105, int(tree_width * 0.31))
+        mode_width = max(60, int(tree_width * 0.14))
+        respawn_width = max(70, int(tree_width * 0.17))
+        remaining_width = max(
+            74,
+            tree_width - order_width - boss_width - mode_width - respawn_width,
         )
+        self.tree.column("Order", width=order_width)
         self.tree.column("Boss", width=boss_width)
-        self.tree.column("Normal Respawn", width=normal_next_width)
-        self.tree.column("Normal Left", width=normal_left_width)
-        self.tree.column("PK Respawn", width=pk_next_width)
-        self.tree.column("PK Left", width=pk_left_width)
+        self.tree.column("Mode", width=mode_width)
+        self.tree.column("Respawn", width=respawn_width)
+        self.tree.column("Remaining", width=remaining_width)
     
     def select_window(self):
         """Select one of the visible Ragnarok clients by its process identity."""
@@ -791,52 +849,45 @@ class BossRespawnTimer:
 
         self.kill_log.setdefault(boss_name, {})[map_type] = make_kill_record(now, map_type)
         self.save_kill_log()
-        self.root.after(0, lambda: self.update_tree_item(boss_name))
-    
-    def update_tree_item(self, boss_name):
-        """Update timer display"""
-        if boss_name not in self.tree_items:
-            return
-        boss_timers = self.kill_log.get(boss_name, {})
-        values = [boss_name]
-        for map_type in MAP_TYPES:
-            timer = boss_timers.get(map_type) if isinstance(boss_timers, dict) else None
-            values.extend(timer_display_values(timer, map_type))
-        item_id = self.tree_items[boss_name]
-        self.tree.item(item_id, values=tuple(values))
+        self.root.after(0, self.refresh_respawn_queue)
 
-    def sort_boss_rows(self):
-        """Show ready bosses first, then sort by their nearest timer."""
-        def sort_key(boss_name):
-            boss_timers = self.kill_log.get(boss_name, {})
-            remaining_times = []
-            for map_type in MAP_TYPES:
-                record = boss_timers.get(map_type) if isinstance(boss_timers, dict) else None
-                parsed_record = parse_kill_record(record, map_type)
-                if parsed_record is None:
-                    continue
-                _, respawn_time, _ = parsed_record
-                now = (
-                    datetime.now(respawn_time.tzinfo)
-                    if respawn_time.tzinfo
-                    else datetime.now()
-                )
-                remaining = (respawn_time - now).total_seconds()
-                if remaining <= 0:
-                    return (0, 0, boss_name.casefold())
-                remaining_times.append(remaining)
-            if not remaining_times:
-                return (0, 0, boss_name.casefold())
-            return (1, min(remaining_times), boss_name.casefold())
+    def refresh_respawn_queue(self):
+        """Render recorded timers in ready-first, earliest-respawn order."""
+        entries = build_respawn_queue(self.kill_log, self.bosses)
+        visible_keys = set()
+        for index, entry in enumerate(entries):
+            key = (entry["boss"], entry["map_type"])
+            visible_keys.add(key)
+            values = (
+                entry["order"],
+                entry["boss"],
+                entry["mode"],
+                entry["respawn"],
+                entry["remaining"],
+            )
+            item_id = self.tree_items.get(key)
+            if item_id is None:
+                item_id = self.tree.insert("", index, values=values)
+                self.tree_items[key] = item_id
+            else:
+                self.tree.item(item_id, values=values)
+            self.tree.move(item_id, "", index)
 
-        for index, boss_name in enumerate(sorted(self.bosses, key=sort_key)):
-            self.tree.move(self.tree_items[boss_name], "", index)
-    
+        for key in list(self.tree_items):
+            if key not in visible_keys:
+                self.tree.delete(self.tree_items.pop(key))
+
+        ready_count = sum(entry["ready"] for entry in entries)
+        if entries:
+            self.queue_status.configure(
+                text=f"{ready_count} ready | {len(entries) - ready_count} upcoming"
+            )
+        else:
+            self.queue_status.configure(text="No recorded respawns")
+
     def update_timers(self):
         """Update all timers every second"""
-        for boss_name in self.bosses:
-            self.update_tree_item(boss_name)
-        self.sort_boss_rows()
+        self.refresh_respawn_queue()
         
         self.root.after(1000, self.update_timers)
 
