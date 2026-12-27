@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.venv/
+data/kill_log.json
+data/config.json
+debug_*.png
+debug_coords/
+diagnostics/
+test_captures/

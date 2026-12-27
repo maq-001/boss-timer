@@ -1,0 +1,852 @@
+"""Boss Respawn Timer for Ragnarok Global Zero."""
+
+from window_capture import (
+    WindowsGraphicsCapture,
+    capture_window_region,
+    capture_frame_region,
+    enable_process_dpi_awareness,
+    find_occluding_window,
+    format_window_details,
+    get_window_geometry,
+    is_valid_game_window,
+    list_ragnarok_windows,
+    region_to_physical_bbox,
+)
+
+# Set process awareness before Tk or other windowing libraries initialize.
+enable_process_dpi_awareness()
+
+import tkinter as tk
+from tkinter import ttk, messagebox
+import json
+import os
+import tempfile
+from difflib import SequenceMatcher
+from datetime import datetime, timedelta
+import re
+import threading
+import pytesseract
+import cv2
+import numpy as np
+import time
+
+# Configuration
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(APP_DIR, "data")
+BOSS_LIST_FILE = os.path.join(DATA_DIR, "bosses.json")
+KILL_LOG_FILE = os.path.join(DATA_DIR, "kill_log.json")
+
+# Tesseract path
+TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+if os.path.exists(TESSERACT_PATH):
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
+
+# Boss respawn times
+RESPAWN_TIMES = {
+    "normal": 115,
+    "pk": 175,
+}
+MAP_TYPES = tuple(RESPAWN_TIMES)
+UNPARSED_LEGACY_RECORD = "_legacy_unparsed"
+
+
+def make_kill_record(kill_time, map_type):
+    if map_type not in RESPAWN_TIMES:
+        raise ValueError(f"Unsupported map type: {map_type}")
+    respawn_minutes = RESPAWN_TIMES[map_type]
+    return {
+        "last_kill": kill_time.isoformat(),
+        "respawn_time": (kill_time + timedelta(minutes=respawn_minutes)).isoformat(),
+        "map_type": map_type,
+        "respawn_minutes": respawn_minutes,
+    }
+
+
+def parse_kill_record(kill_data, map_type=None):
+    if not isinstance(kill_data, dict):
+        return None
+    try:
+        kill_time = datetime.fromisoformat(kill_data["last_kill"])
+        respawn_time = datetime.fromisoformat(kill_data["respawn_time"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+    map_type = map_type or kill_data.get("map_type")
+    if not isinstance(map_type, str):
+        return None
+    respawn_minutes = RESPAWN_TIMES.get(map_type)
+    if respawn_minutes is None:
+        return None
+    return kill_time, respawn_time, respawn_minutes
+
+
+def timer_display_values(kill_data, map_type, now=None):
+    parsed_record = parse_kill_record(kill_data, map_type)
+    if parsed_record is None:
+        return "Never", "Never"
+
+    _, respawn_time, _ = parsed_record
+    if now is None:
+        now = datetime.now(respawn_time.tzinfo) if respawn_time.tzinfo else datetime.now()
+    time_left = respawn_time - now
+    if time_left.total_seconds() <= 0:
+        time_left_text = "READY"
+    else:
+        hours, remainder = divmod(int(time_left.total_seconds()), 3600)
+        minutes, seconds = divmod(remainder, 60)
+        time_left_text = f"{hours}h {minutes}m {seconds}s"
+    return respawn_time.strftime("%Y-%m-%d %H:%M"), time_left_text
+
+
+def _normalize_timer_record(record, map_type):
+    if not isinstance(record, dict):
+        return record, False
+    try:
+        kill_time = datetime.fromisoformat(
+            record.get("last_kill", record.get("killed_at"))
+        )
+    except (KeyError, TypeError, ValueError):
+        return record, False
+
+    normalized = dict(record)
+    normalized.update(make_kill_record(kill_time, map_type))
+    return normalized, normalized != record
+
+
+def migrate_kill_log(data):
+    if not isinstance(data, dict):
+        raise ValueError("The kill log must contain a JSON object")
+
+    migrated = {}
+    changed = False
+    for boss, boss_data in data.items():
+        if not isinstance(boss_data, dict):
+            migrated[boss] = {UNPARSED_LEGACY_RECORD: boss_data}
+            changed = True
+            continue
+
+        if any(field in boss_data for field in ("last_kill", "respawn_time", "map_type")):
+            map_type = boss_data.get("map_type")
+            if not isinstance(map_type, str) or map_type not in RESPAWN_TIMES:
+                migrated[boss] = {UNPARSED_LEGACY_RECORD: boss_data}
+            else:
+                record, _ = _normalize_timer_record(boss_data, map_type)
+                migrated[boss] = {map_type: record}
+            changed = True
+            continue
+
+        boss_timers = {}
+        for key, record in boss_data.items():
+            if key in RESPAWN_TIMES:
+                record, record_changed = _normalize_timer_record(record, key)
+                changed = changed or record_changed
+            boss_timers[key] = record
+        migrated[boss] = boss_timers
+
+    return migrated, changed or migrated != data
+
+
+def normalize_character_ocr(text):
+    if not text:
+        return None
+
+    expected_name = "minimigs"
+    normalized = "".join(character for character in text.casefold() if character.isalnum())
+    for start in range(len(normalized)):
+        for length in range(len(expected_name) - 1, len(expected_name) + 2):
+            candidate = normalized[start:start + length]
+            if (
+                candidate.startswith(expected_name[0])
+                and candidate.endswith(expected_name[-1])
+                and SequenceMatcher(None, candidate, expected_name).ratio() >= 0.85
+            ):
+                return expected_name
+    return text.strip() or None
+
+
+def announcement_region_for_window(geometry):
+    logical_width = geometry.logical_bounds[2] - geometry.logical_bounds[0]
+    logical_height = geometry.logical_bounds[3] - geometry.logical_bounds[1]
+    if logical_width <= 0 or logical_height <= 0:
+        raise ValueError("The selected game window has invalid dimensions")
+    return (
+        round(logical_width * 0.05),
+        round(logical_height * 0.025),
+        round(logical_width * 0.95),
+        round(logical_height * 0.40),
+    )
+
+
+def fit_window_to_screen(
+    screen_width,
+    screen_height,
+    preferred=(760, 700),
+    minimum=(520, 420),
+    margin=32,
+):
+    return (
+        min(preferred[0], max(minimum[0], screen_width - margin)),
+        min(preferred[1], max(minimum[1], screen_height - margin)),
+    )
+
+
+class WindowFinder:
+    """Finds visible Ragnarok clients and their physical screen bounds."""
+
+    @staticmethod
+    def list_game_windows():
+        return list_ragnarok_windows()
+
+
+class BossRespawnTimer:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Boss Respawn Timer - Ragnarok Global Zero")
+        width, height = fit_window_to_screen(
+            self.root.winfo_screenwidth(),
+            self.root.winfo_screenheight(),
+        )
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(520, 420)
+        self.root.resizable(True, True)
+        
+        self.bosses = []
+        self.kill_log = {}
+        self.selected_window = None
+        self.window_name = None
+        self.monitoring = False
+        self.last_detected_timer = None
+        self.last_detection_time = None
+        self.detected_character = None
+        
+        self.load_data()
+        self.create_ui()
+        self.update_timers()
+        
+    def load_data(self):
+        """Load boss list and kill log"""
+        if os.path.exists(BOSS_LIST_FILE):
+            with open(BOSS_LIST_FILE, 'r') as f:
+                self.bosses = json.load(f)
+        else:
+            self.bosses = ["Phreeoni", "Mistress", "Doppelganger", "Osiris", "Drake", "Eddga", "Garm"]
+        
+        if os.path.exists(KILL_LOG_FILE):
+            try:
+                with open(KILL_LOG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.kill_log, migrated = migrate_kill_log(data)
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                raise RuntimeError(
+                    f"Cannot load kill history from {KILL_LOG_FILE}: {exc}"
+                ) from exc
+            if migrated:
+                self.save_kill_log()
+    
+    def save_kill_log(self):
+        """Atomically save the kill log."""
+        directory = os.path.dirname(KILL_LOG_FILE) or DATA_DIR
+        os.makedirs(directory, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=directory,
+                prefix=".kill_log.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = temporary_file.name
+                json.dump(self.kill_log, temporary_file, indent=2)
+            os.replace(temporary_path, KILL_LOG_FILE)
+            temporary_path = None
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.remove(temporary_path)
+    
+    def create_ui(self):
+        """Create user interface"""
+        style = ttk.Style(self.root)
+        style.configure("TLabel", font=("Arial", 9))
+        style.configure("TLabelframe.Label", font=("Arial", 9, "bold"))
+        style.configure("TButton", font=("Arial", 9))
+        style.configure("Treeview", font=("Arial", 9), rowheight=22)
+        style.configure("Treeview.Heading", font=("Arial", 9, "bold"), padding=(4, 2))
+
+        step1_frame = ttk.LabelFrame(self.root, text="STEP 1: Select Window", padding=7)
+        step1_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
+        self.select_button = ttk.Button(
+            step1_frame,
+            text="1. Select Ragnarok Client",
+            command=self.select_window,
+            width=20,
+        )
+        self.select_button.pack(side=tk.LEFT, padx=3)
+        self.window_label = ttk.Label(
+            step1_frame,
+            text="No window selected",
+            foreground="red",
+            font=("Arial", 9, "bold"),
+            justify=tk.LEFT,
+            anchor=tk.W,
+        )
+        self.window_label.pack(
+            side=tk.LEFT,
+            fill=tk.X,
+            expand=True,
+            padx=4,
+            pady=(3, 0),
+        )
+
+        step2_frame = ttk.LabelFrame(self.root, text="STEP 2: Start Monitoring", padding=7)
+        step2_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
+        btn2_frame = ttk.Frame(step2_frame)
+        btn2_frame.pack(fill=tk.X)
+        self.monitor_btn = ttk.Button(
+            btn2_frame,
+            text="2. Start Monitoring",
+            command=self.toggle_monitoring,
+            width=20,
+            state=tk.DISABLED,
+        )
+        self.monitor_btn.pack(side=tk.LEFT, padx=3)
+        self.monitoring_label = ttk.Label(
+            btn2_frame,
+            text="Stopped",
+            foreground="red",
+            font=("Arial", 9, "bold"),
+            justify=tk.LEFT,
+            anchor=tk.W,
+        )
+        self.monitoring_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=7)
+
+        info_frame = ttk.LabelFrame(self.root, text="Detection Status", padding=4)
+        info_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
+        grid_frame = ttk.Frame(info_frame)
+        grid_frame.pack(fill=tk.X)
+        ttk.Label(grid_frame, text="Character:", font=("Arial", 8)).grid(
+            row=0, column=0, sticky=tk.W, padx=4
+        )
+        self.char_label = ttk.Label(
+            grid_frame,
+            text="Not detected",
+            foreground="orange",
+            font=("Arial", 8, "bold"),
+        )
+        self.char_label.grid(row=0, column=1, sticky=tk.W, padx=5)
+        ttk.Label(grid_frame, text="Announcement:", font=("Arial", 8)).grid(
+            row=0, column=2, sticky=tk.W, padx=4
+        )
+        self.announce_label = ttk.Label(
+            grid_frame,
+            text="Waiting...",
+            foreground="orange",
+            font=("Arial", 8, "bold"),
+        )
+        self.announce_label.grid(row=0, column=3, sticky=tk.W, padx=5)
+        grid_frame.columnconfigure(1, weight=1)
+        grid_frame.columnconfigure(3, weight=1)
+
+        table_frame = ttk.LabelFrame(
+            self.root,
+            text="Boss Timers: Normal 115m / PK 175m",
+            padding=4,
+        )
+        table_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=3)
+        scroll = ttk.Scrollbar(table_frame)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree = ttk.Treeview(
+            table_frame,
+            columns=(
+                "Boss",
+                "Normal Respawn",
+                "Normal Left",
+                "PK Respawn",
+                "PK Left",
+            ),
+            height=13,
+            yscrollcommand=scroll.set,
+        )
+        scroll.config(command=self.tree.yview)
+        self.tree.heading("#0", text="")
+        self.tree.heading("Boss", text="Boss Name")
+        self.tree.heading("Normal Respawn", text="Normal Respawn")
+        self.tree.heading("Normal Left", text="Normal Left")
+        self.tree.heading("PK Respawn", text="PK Respawn")
+        self.tree.heading("PK Left", text="PK Left")
+        self.tree.column("#0", width=0, stretch=False)
+        self.tree.column("Boss", width=140, minwidth=75, anchor=tk.W, stretch=True)
+        self.tree.column(
+            "Normal Respawn", width=140, minwidth=90, anchor=tk.CENTER, stretch=True
+        )
+        self.tree.column(
+            "Normal Left", width=110, minwidth=64, anchor=tk.CENTER, stretch=True
+        )
+        self.tree.column(
+            "PK Respawn", width=140, minwidth=90, anchor=tk.CENTER, stretch=True
+        )
+        self.tree.column("PK Left", width=110, minwidth=64, anchor=tk.CENTER, stretch=True)
+        self.tree.pack(fill=tk.BOTH, expand=True)
+
+        self.tree_items = {}
+        for boss in self.bosses:
+            item_id = self.tree.insert(
+                "",
+                "end",
+                text="",
+                values=(boss, "Never", "Never", "Never", "Never"),
+            )
+            self.tree_items[boss] = item_id
+
+        self.root.bind("<Configure>", self._resize_ui_to_window)
+        self.root.after_idle(self._resize_ui_to_window)
+
+    def _resize_ui_to_window(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        label_width = max(
+            120,
+            self.root.winfo_width() - self.select_button.winfo_width() - 56,
+        )
+        self.window_label.configure(wraplength=label_width)
+        self.monitoring_label.configure(
+            wraplength=max(160, self.root.winfo_width() - self.monitor_btn.winfo_width() - 48)
+        )
+
+        tree_width = max(405, self.tree.winfo_width() - 2)
+        boss_width = max(75, int(tree_width * 0.22))
+        normal_next_width = max(90, int(tree_width * 0.22))
+        normal_left_width = max(64, int(tree_width * 0.17))
+        pk_next_width = max(90, int(tree_width * 0.22))
+        pk_left_width = tree_width - (
+            boss_width + normal_next_width + normal_left_width + pk_next_width
+        )
+        self.tree.column("Boss", width=boss_width)
+        self.tree.column("Normal Respawn", width=normal_next_width)
+        self.tree.column("Normal Left", width=normal_left_width)
+        self.tree.column("PK Respawn", width=pk_next_width)
+        self.tree.column("PK Left", width=pk_left_width)
+    
+    def select_window(self):
+        """Select one of the visible Ragnarok clients by its process identity."""
+        try:
+            named_windows = WindowFinder.list_game_windows()
+        except Exception as exc:
+            messagebox.showerror("Window detection failed", str(exc))
+            return
+
+        if not named_windows:
+            messagebox.showerror(
+                "No Ragnarok clients found",
+                "Open a visible Ragnarok : Zero Global client, then select it here.",
+            )
+            return
+        
+        select_win = tk.Toplevel(self.root)
+        select_win.title("Select Ragnarok Client")
+        select_win.transient(self.root)
+        select_win.update_idletasks()
+        width, height = fit_window_to_screen(
+            select_win.winfo_screenwidth(),
+            select_win.winfo_screenheight(),
+            preferred=(900, 460),
+            minimum=(520, 360),
+            margin=48,
+        )
+        select_win.geometry(f"{width}x{height}")
+
+        ttk.Label(
+            select_win,
+            text="Choose the game client by display, physical size/position, PID and HWND. Select a row to see its full process path.",
+            font=("Arial", 9, "bold"),
+            wraplength=width - 28,
+            justify=tk.LEFT,
+        ).pack(fill=tk.X, padx=12, pady=8)
+        
+        frame = ttk.Frame(select_win)
+        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        client_tree = ttk.Treeview(
+            frame,
+            columns=("Display", "Size / Position", "PID", "HWND"),
+            show="headings",
+            selectmode="browse",
+            yscrollcommand=scroll.set,
+        )
+        scroll.config(command=client_tree.yview)
+        client_tree.heading("Display", text="Display")
+        client_tree.heading("Size / Position", text="Physical size / position")
+        client_tree.heading("PID", text="PID")
+        client_tree.heading("HWND", text="HWND")
+        client_tree.column("Display", width=90, minwidth=70, stretch=False)
+        client_tree.column("Size / Position", width=max(180, int(width * 0.42)), minwidth=150)
+        client_tree.column("PID", width=80, minwidth=65, stretch=False)
+        client_tree.column("HWND", width=110, minwidth=85, stretch=False)
+        client_tree.pack(fill=tk.BOTH, expand=True)
+        
+        for i, w in enumerate(named_windows):
+            left, top, right, bottom = w["geometry"].physical_bounds
+            display = w.get("monitor_device", "Unknown display").split("\\")[-1]
+            client_tree.insert(
+                "",
+                tk.END,
+                iid=str(i),
+                values=(
+                    display,
+                    f"{right - left}x{bottom - top} at ({left}, {top})",
+                    w["pid"],
+                    f'0x{w["hwnd"]:X}',
+                ),
+            )
+
+        details = ttk.Label(
+            select_win,
+            text="Select a client to view its process path and physical bounds.",
+            font=("Arial", 8),
+            justify=tk.LEFT,
+            anchor=tk.W,
+            wraplength=width - 28,
+        )
+        details.pack(fill=tk.X, padx=12, pady=4)
+
+        def update_details(_event=None):
+            selection = client_tree.selection()
+            if selection:
+                details.config(text=format_window_details(named_windows[int(selection[0])]))
+
+        def resize_details(event):
+            if event.widget is select_win:
+                details.configure(wraplength=max(260, event.width - 28))
+
+        client_tree.bind("<<TreeviewSelect>>", update_details)
+        select_win.bind("<Configure>", resize_details)
+        
+        def confirm():
+            selection = client_tree.selection()
+            if not selection:
+                messagebox.showwarning("No selection", "Select the Ragnarok client to monitor.")
+                return
+            
+            idx = int(selection[0])
+            window = named_windows[idx]
+            if not is_valid_game_window(window["hwnd"], window["pid"]):
+                messagebox.showerror(
+                    "Client changed",
+                    "That Ragnarok client closed or changed while the list was open. Reopen the list and choose a current client.",
+                )
+                select_win.destroy()
+                return
+
+            try:
+                window["geometry"] = get_window_geometry(window["hwnd"])
+            except Exception as exc:
+                messagebox.showerror("Cannot read client bounds", str(exc))
+                return
+
+            self.selected_window = window
+            self.window_name = window["title"]
+            left, top, right, bottom = window["geometry"].physical_bounds
+            display = window.get("monitor_device", "Unknown display").split("\\")[-1]
+            identity = (
+                f'{display} | {right - left}x{bottom - top} at ({left}, {top}) | '
+                f'PID {window["pid"]} | HWND 0x{window["hwnd"]:X}'
+            )
+            self.window_label.config(text=identity, foreground="green")
+            self.monitor_btn.config(state=tk.NORMAL)
+            select_win.destroy()
+        
+        ttk.Button(
+            select_win,
+            text="Use Selected Client",
+            command=confirm,
+            width=26,
+        ).pack(pady=8)
+    
+    def toggle_monitoring(self):
+        """Start/stop monitoring"""
+        if not self.selected_window:
+            messagebox.showerror("No client selected", "Select a Ragnarok client first.")
+            return
+        
+        self.monitoring = not self.monitoring
+        
+        if self.monitoring:
+            self.monitoring_label.config(text="Running", foreground="green")
+            self.monitor_btn.config(text="2. Stop Monitoring")
+            monitor_thread = threading.Thread(target=self.monitor_screen, daemon=True)
+            monitor_thread.start()
+        else:
+            self.monitoring = False
+            self.monitoring_label.config(text="Stopped", foreground="red")
+            self.monitor_btn.config(text="2. Start Monitoring")
+    
+    def monitor_screen(self):
+        """Main monitoring loop"""
+        covered_by = None
+        window_capture = None
+        attempted_hwnd = None
+        capture_error = None
+        last_status = None
+
+        def set_status(text, color):
+            nonlocal last_status
+            if text != last_status:
+                self.root.after(
+                    0,
+                    lambda value=text, foreground=color: self.monitoring_label.config(
+                        text=value,
+                        foreground=foreground,
+                    ),
+                )
+                last_status = text
+
+        try:
+            while self.monitoring:
+                window = self.selected_window
+                if not is_valid_game_window(window["hwnd"], window["pid"]):
+                    raise RuntimeError(
+                        "The selected Ragnarok client closed, was hidden, or was minimized."
+                    )
+
+                if attempted_hwnd != window["hwnd"]:
+                    if window_capture is not None:
+                        window_capture.close()
+                    window_capture = None
+                    attempted_hwnd = window["hwnd"]
+                    capture_error = None
+                    try:
+                        window_capture = WindowsGraphicsCapture(window["hwnd"])
+                    except Exception as error:
+                        capture_error = str(error)
+
+                geometry = get_window_geometry(window["hwnd"])
+                char_region = (22, 26, 120, 42)
+                announce_region = announcement_region_for_window(geometry)
+
+                frame_image = None
+                if window_capture is not None:
+                    try:
+                        frame_image = window_capture.capture()
+                    except Exception as error:
+                        capture_error = str(error)
+                        window_capture.close()
+                        window_capture = None
+
+                if frame_image is not None:
+                    if covered_by:
+                        covered_by = None
+                    set_status("Running (Windows window capture)", "green")
+                    char_img = capture_frame_region(
+                        frame_image, geometry, char_region
+                    )
+                    announce_img = capture_frame_region(
+                        frame_image, geometry, announce_region
+                    )
+                else:
+                    occluder = find_occluding_window(
+                        window["hwnd"],
+                        (
+                            region_to_physical_bbox(geometry, char_region),
+                            region_to_physical_bbox(geometry, announce_region),
+                        ),
+                    )
+                    if occluder:
+                        covered_by = occluder
+                        set_status(
+                            f"Waiting: covered by {occluder} (screen fallback)",
+                            "orange",
+                        )
+                        time.sleep(0.5)
+                        continue
+
+                    covered_by = None
+                    if capture_error:
+                        set_status(
+                            f"Screen fallback; keep game visible ({capture_error})",
+                            "orange",
+                        )
+                    else:
+                        set_status(
+                            "Running (screen capture; keep game visible)",
+                            "green",
+                        )
+                    char_img = capture_window_region(geometry, char_region)
+                    announce_img = capture_window_region(geometry, announce_region)
+
+                char_name = self.extract_text(char_img)
+                if char_name and len(char_name) > 1:
+                    self.detected_character = char_name
+                    self.root.after(
+                        0,
+                        lambda n=char_name: self.char_label.config(text=n, foreground="green"),
+                    )
+
+                boss_info = self.detect_announcement(announce_img)
+                if boss_info:
+                    boss_name, map_type = boss_info
+                    self.root.after(
+                        0,
+                        lambda name=boss_name, kind=map_type: self.announce_label.config(
+                            text=f"{name} ({kind})",
+                            foreground="green",
+                        ),
+                    )
+                    self.log_boss_kill(boss_name, map_type)
+
+                time.sleep(0.5)
+        except Exception as e:
+            self.monitoring = False
+            self.root.after(0, lambda error=str(e): self.monitoring_failed(error))
+        finally:
+            if window_capture is not None:
+                window_capture.close()
+
+    def monitoring_failed(self, error):
+        self.monitoring_label.config(text=f"Capture failed: {error}", foreground="red")
+        self.monitor_btn.config(text="2. Start Monitoring")
+    
+    def extract_text(self, img):
+        """Extract text using OCR"""
+        img_np = np.array(img)
+        gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+
+        _, binary = cv2.threshold(gray, 120, 255, cv2.THRESH_BINARY)
+        enlarged = cv2.resize(
+            binary,
+            None,
+            fx=4,
+            fy=4,
+            interpolation=cv2.INTER_CUBIC,
+        )
+        text = pytesseract.image_to_string(
+            enlarged,
+            config=(
+                "--psm 7 --oem 3 "
+                "-c tessedit_char_whitelist="
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+            ),
+        )
+        return normalize_character_ocr(text)
+    
+    def detect_announcement(self, img):
+        """Detect a wrapped gold boss banner and OCR its text."""
+        img_np = np.array(img)
+        img_hsv = cv2.cvtColor(img_np, cv2.COLOR_RGB2HSV)
+
+        lower_gold = np.array([8, 45, 75])
+        upper_gold = np.array([40, 255, 255])
+        mask = cv2.inRange(img_hsv, lower_gold, upper_gold)
+        if cv2.countNonZero(mask) < 80:
+            return None
+
+        enlarged = cv2.resize(
+            mask,
+            None,
+            fx=3,
+            fy=3,
+            interpolation=cv2.INTER_CUBIC,
+        )
+        text = pytesseract.image_to_string(enlarged, config="--psm 6 --oem 3")
+
+        if not text.strip():
+            return None
+
+        return self.parse_announcement(text)
+    
+    def parse_announcement(self, text):
+        """Identify a boss and map mode from wrapped announcement text."""
+        text_clean = re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
+        compact_text = text_clean.replace(" ", "")
+
+        for boss in self.bosses:
+            compact_boss = re.sub(r"[^a-z0-9]+", "", boss.casefold())
+            if compact_boss in compact_text:
+                map_type = (
+                    "pk"
+                    if re.search(r"\bpk\b|\bp[\s-]*v[\s-]*p\b", text_clean)
+                    else "normal"
+                )
+                return (boss, map_type)
+
+        return None
+    
+    def log_boss_kill(self, boss_name, map_type):
+        """Log a boss kill"""
+        if map_type not in RESPAWN_TIMES:
+            raise ValueError(f"Unsupported map type: {map_type}")
+        now = datetime.now()
+        detection_key = (boss_name, map_type)
+        if (
+            self.last_detected_timer == detection_key
+            and self.last_detection_time
+            and (now - self.last_detection_time).total_seconds() < 10
+        ):
+            self.last_detection_time = now
+            return
+
+        self.last_detected_timer = detection_key
+        self.last_detection_time = now
+
+        self.kill_log.setdefault(boss_name, {})[map_type] = make_kill_record(now, map_type)
+        self.save_kill_log()
+        self.root.after(0, lambda: self.update_tree_item(boss_name))
+    
+    def update_tree_item(self, boss_name):
+        """Update timer display"""
+        if boss_name not in self.tree_items:
+            return
+        boss_timers = self.kill_log.get(boss_name, {})
+        values = [boss_name]
+        for map_type in MAP_TYPES:
+            timer = boss_timers.get(map_type) if isinstance(boss_timers, dict) else None
+            values.extend(timer_display_values(timer, map_type))
+        item_id = self.tree_items[boss_name]
+        self.tree.item(item_id, values=tuple(values))
+
+    def sort_boss_rows(self):
+        """Show ready bosses first, then sort by their nearest timer."""
+        def sort_key(boss_name):
+            boss_timers = self.kill_log.get(boss_name, {})
+            remaining_times = []
+            for map_type in MAP_TYPES:
+                record = boss_timers.get(map_type) if isinstance(boss_timers, dict) else None
+                parsed_record = parse_kill_record(record, map_type)
+                if parsed_record is None:
+                    continue
+                _, respawn_time, _ = parsed_record
+                now = (
+                    datetime.now(respawn_time.tzinfo)
+                    if respawn_time.tzinfo
+                    else datetime.now()
+                )
+                remaining = (respawn_time - now).total_seconds()
+                if remaining <= 0:
+                    return (0, 0, boss_name.casefold())
+                remaining_times.append(remaining)
+            if not remaining_times:
+                return (0, 0, boss_name.casefold())
+            return (1, min(remaining_times), boss_name.casefold())
+
+        for index, boss_name in enumerate(sorted(self.bosses, key=sort_key)):
+            self.tree.move(self.tree_items[boss_name], "", index)
+    
+    def update_timers(self):
+        """Update all timers every second"""
+        for boss_name in self.bosses:
+            self.update_tree_item(boss_name)
+        self.sort_boss_rows()
+        
+        self.root.after(1000, self.update_timers)
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    try:
+        app = BossRespawnTimer(root)
+    except RuntimeError as error:
+        messagebox.showerror("Unable to load kill history", str(error))
+        root.destroy()
+    else:
+        root.mainloop()

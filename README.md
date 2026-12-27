@@ -1,0 +1,172 @@
+# Boss Respawn Timer - Ragnarok Global Zero
+
+A lightweight MVP that detects Ragnarok Global Zero boss announcements and tracks respawn timers.
+
+## Quick Start
+
+```bash
+cd boss-timer
+run.bat
+```
+
+That's it. Click buttons and watch bosses.
+
+### Sharing with a friend
+
+This is the private test repository. After the owner invites you on GitHub, clone it and start the app:
+
+```bash
+git clone https://github.com/maq-001/boss-timer.git
+cd boss-timer
+run.bat
+```
+
+Install Tesseract OCR separately as described in [SETUP.md](SETUP.md). Your local kill log and window settings are not included in the repository.
+
+## What It Does
+
+This utility automatically:
+
+1. **Detects boss kills** - Finds wrapped gold announcements near the top of the selected game window and recognizes both boss name and map type
+2. **Logs boss announcements** - Starts a 115-minute Normal or 175-minute PK/PVP countdown
+3. **Shows respawn timers** - Keeps independent Normal and PK countdowns for every boss
+4. **Shows character-region OCR** - Displays the text read from the upper-left character area
+5. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
+
+## Window capture
+
+The app lists visible `Ragnarok : Zero Global` clients, including smaller sub-clients, and excludes the timer itself. The picker identifies each instance by display, physical size/position, PID, and HWND; select a row to see its full process path, display resolution, and DPI. Physical window capture is recalculated for the selected HWND, so clients can be on monitors with different sizes and scaling.
+
+The timer window opens at a compact size appropriate for the current screen, can be resized, and wraps long status text. The table shows each boss once, with separate Normal and PK next-respawn/countdown columns, and scrolls when the display is too short to show every boss at once.
+
+Capture first uses Windows Graphics Capture for the exact selected HWND, so an unobstructed game image can be read even when another window covers it. The capture frame pool follows client-size changes, including changes after moving a client between differently scaled displays. Windows may show a yellow capture border. This is a supported Windows API; it does not read game memory, inject code, or take focus.
+
+If Windows Graphics Capture is unavailable or the game does not provide usable frames, the app falls back to DPI-aware screen capture. That fallback only runs while both regions are unobstructed; otherwise monitoring pauses and names the covering window rather than reading unrelated pixels. Minimized or hidden game windows are not captured.
+
+Windows Graphics Capture bindings are installed automatically on Python 3.11+. Python 3.8–3.10 can still run the app with the guarded visible-screen fallback.
+
+## UI Overview
+
+```
+1. Select the Ragnarok client to monitor.
+2. Start monitoring. Character and boss announcement status appear above the timer table.
+3. The table shows both Normal (115-minute) and PK (175-minute) timers for each boss, with ready bosses first and upcoming timers ordered by the nearest respawn.
+```
+
+## Usage - 2 Steps
+
+### Step 1: Select Window
+- Click **"1. Select Ragnarok Client"**.
+- Choose the intended client by checking its process path, PID, HWND, and physical screen position.
+- Confirm the selection.
+
+### Step 2: Start Monitoring
+- Click **"2. Start Monitoring"**.
+- Status shows: `Monitoring: Running` (green)
+- Character status shows the OCR text when the selected game region is readable
+- Kill any boss in-game
+- The detected announcement updates only its matching Normal or PK timer
+- The timer counts down from 115 minutes for Normal or 175 minutes for PK/PVP
+
+Both timers remain visible for each boss; a timer with no recorded kill shows **Never**.
+Existing kill logs migrate to the separate mode timers on startup. Kill timestamps and map types are retained, the respawn dates are recalculated to 115/175 minutes, and unrecognized records are preserved. A malformed JSON file triggers an error instead of being replaced.
+
+## Features
+
+| Feature | Status |
+|---------|--------|
+| Auto-detect boss kills | ✅ |
+| Character-region OCR readout | ✅ |
+| Live respawn countdown | ✅ |
+| 13 Ragnarok bosses | ✅ |
+| Separate Normal and PK timer per boss | ✅ |
+| Persistent kill logs | ✅ |
+| Normal 115-minute and PK 175-minute durations | ✅ |
+| Reads selected-window frames only (no memory access or injection) | ✅ |
+
+## System Check
+
+Dependencies are installed by `python setup.py`; Tesseract OCR must also be installed separately (see below).
+
+Run anytime:
+```bash
+python check_config.py
+```
+
+## Configuration
+
+### Add Bosses
+Edit `data/bosses.json`:
+```json
+[
+  "Amon Ra",
+  "Baphomet",
+  "Your Boss Here"
+]
+```
+
+### Respawn Durations
+The defaults are defined in `boss_timer_final.py`:
+```python
+RESPAWN_TIMES = {
+    "normal": 115,
+    "pk": 175
+}
+```
+Each announcement updates only that boss's matching map-type timer.
+
+## Files
+
+```
+boss-timer/
+├── boss_timer_final.py     ← MAIN APP (this one)
+├── check_config.py         ← Verify setup
+├── data/
+│   └── bosses.json        ← Boss list (edit to add more)
+└── README.md              ← This file
+```
+
+## Safety
+
+- ✅ Screen capture only (like a screenshot)
+- ✅ No game memory access
+- ✅ No code injection
+- ✅ No debuggers
+
+## Troubleshooting
+
+### "Character not detected"
+- Wait 2-3 seconds after starting monitoring
+- Ensure character name visible in upper-left
+
+### "Boss kill not detected"
+- Ensure "Monitoring" shows "Running" (green)
+- Kill another boss to test
+- Yellow text must be visible at top
+
+### "Screen fallback" or "Waiting: covered"
+- Install the Windows Graphics Capture packages with `python setup.py`
+- Keep the selected game window open and not minimized
+- If Windows Graphics Capture cannot capture this client, keep both monitored regions unobstructed; the fallback intentionally pauses when another window covers them
+
+### App won't launch
+```bash
+python check_config.py
+```
+
+### Tesseract error
+Download from: https://github.com/UB-Mannheim/tesseract/wiki  
+Install to: `C:\Program Files\Tesseract-OCR\`
+
+## Respawn Times
+
+Respawn durations:
+- **Normal maps**: 115 minutes
+- **PK/PVP maps**: 175 minutes
+
+## Launch
+
+```bash
+python boss_timer_final.py
+```
+
