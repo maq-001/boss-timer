@@ -146,6 +146,9 @@ class KillLogTests(unittest.TestCase):
         app.root = Mock()
         app.last_detected_timer = None
         app.last_detection_time = None
+        app.settings = {"discord_enabled": True, "discord_webhook_url": "local"}
+        app._closing = False
+        app._queue_discord_notification = Mock()
 
         app.log_boss_kill("Amon Ra", "normal")
         normal_record = dict(app.kill_log["Amon Ra"]["normal"])
@@ -171,6 +174,8 @@ class KillLogTests(unittest.TestCase):
 
         app.log_boss_kill("Amon Ra", "pk")
         self.assertEqual(app.save_kill_log.call_count, 2)
+        self.assertEqual(app._queue_discord_notification.call_count, 2)
+        self.assertIn("Boss detected: Amon Ra", app._queue_discord_notification.call_args.args[0]["content"])
 
     def test_legacy_records_migrate_to_their_mode_and_new_durations(self):
         normal_kill = datetime(2026, 1, 2, 12, 30)
@@ -554,8 +559,13 @@ class ResponsiveUiTests(unittest.TestCase):
         path = os.path.join(tempfile.mkdtemp(), "s.json")
         self.addCleanup(shutil.rmtree, os.path.dirname(path))
         self.assertEqual(load_settings(path), {})
-        save_settings({"always_on_top": True}, path)
-        self.assertEqual(load_settings(path), {"always_on_top": True})
+        settings = {
+            "always_on_top": True,
+            "discord_enabled": True,
+            "discord_webhook_url": "https://discord.com/api/webhooks/123/token",
+        }
+        save_settings(settings, path)
+        self.assertEqual(load_settings(path), settings)
 
     def test_toggle_warns_when_settings_cannot_be_saved(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
@@ -567,6 +577,35 @@ class ResponsiveUiTests(unittest.TestCase):
             app.toggle_always_on_top()
         app.root.attributes.assert_called_with("-topmost", True)
         box.showwarning.assert_called_once()
+
+    def test_discord_settings_preserve_existing_local_preferences(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.settings = {"always_on_top": True, "other_setting": "keep"}
+        app._set_discord_status = Mock()
+        webhook_url = "https://discord.com/api/webhooks/123456/token"
+
+        with patch("boss_timer_final.save_settings") as save:
+            app.save_discord_settings(True, webhook_url)
+
+        saved = save.call_args.args[0]
+        self.assertEqual(saved["always_on_top"], True)
+        self.assertEqual(saved["other_setting"], "keep")
+        self.assertTrue(saved["discord_enabled"])
+        self.assertEqual(saved["discord_webhook_url"], webhook_url)
+        app._set_discord_status.assert_called_once_with("Discord updates are enabled.")
+
+    def test_invalid_discord_settings_are_not_saved_or_echoed(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.settings = {"always_on_top": True}
+        secret_url = "https://example.com/api/webhooks/123/token"
+
+        with patch("boss_timer_final.save_settings") as save, \
+                patch("boss_timer_final.messagebox") as box:
+            app.save_discord_settings(True, secret_url)
+
+        save.assert_not_called()
+        box.showerror.assert_called_once()
+        self.assertNotIn(secret_url, str(box.showerror.call_args))
 
 
 class AnnouncementDetectionTests(unittest.TestCase):
@@ -722,9 +761,9 @@ class AnnouncementDetectionTests(unittest.TestCase):
 
     def test_woe_cards_track_current_guild_per_castle(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
-        app.last_woe_event = None
-        app.last_woe_detection_time = None
         app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
+        app.woe_owners = {}
+        app.settings = {}
         app.woe_status = Mock()
 
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
@@ -749,9 +788,9 @@ class AnnouncementDetectionTests(unittest.TestCase):
 
     def test_woe_cards_coalesce_clear_ocr_variants_of_unique_castle_names(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
-        app.last_woe_event = None
-        app.last_woe_detection_time = None
         app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
+        app.woe_owners = {}
+        app.settings = {}
         app.woe_status = Mock()
 
         app.log_woe_event("Guild A", "Scarlet Palace", "Greenwood Lake")
@@ -766,6 +805,32 @@ class AnnouncementDetectionTests(unittest.TestCase):
             text="Guild C",
             foreground="#f2f5f7",
         )
+
+    def test_only_confirmed_castle_owner_changes_are_queued_once(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
+        app.woe_owners = {}
+        app.woe_status = Mock()
+        app.settings = {"discord_enabled": True, "discord_webhook_url": "local"}
+        app._queue_discord_notification = Mock()
+
+        app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
+        app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
+        app.log_woe_event("  monk ", "Holy Shadow", "OCR location text")
+        app.log_woe_event("Guardians", "Holy Shadow", "Greenwood Lake")
+        app.log_woe_event("Guardians", "Holy Shadow", "Greenwood Lake")
+
+        app._queue_discord_notification.assert_called_once()
+        payload = app._queue_discord_notification.call_args.args[0]
+        self.assertEqual(
+            payload["content"],
+            "Castle ownership changed\n"
+            "Castle: Holy Shadow\n"
+            "New owner: Guardians\n"
+            "Previous owner: Monk",
+        )
+        self.assertNotIn("Greenwood", payload["content"])
+        self.assertNotIn("OCR", payload["content"])
 
 
 class CaptureFallbackTests(unittest.TestCase):

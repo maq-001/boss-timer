@@ -21,7 +21,7 @@ cd boss-timer
 run.bat
 ```
 
-Install Tesseract OCR separately as described in [SETUP.md](SETUP.md). Your local kill log and window settings are not included in the repository.
+Install Tesseract OCR separately as described in [SETUP.md](SETUP.md). Your local kill log, window preferences, and any Discord webhook URL are not included in the repository.
 
 ## What It Does
 
@@ -33,6 +33,7 @@ This utility automatically:
 4. **Monitors WoE castles** - Shows 10 fixed, scrollable castle cards grouped by realm, each with its current guild occupant
 5. **Shows character-region OCR** - Displays the text read from the upper-left character area
 6. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
+7. **Optional Discord updates** - Posts accepted boss kills and confirmed castle-owner changes to a locally configured webhook
 
 ## Window capture
 
@@ -106,6 +107,14 @@ python check_config.py
 ```
 
 ## Configuration
+
+### Discord Updates
+
+Open **Discord settings** in the app, paste the webhook URL there (do not send it in chat), and enable automatic updates. The URL is masked in the field and stored locally as plaintext in the git-ignored `data/settings.json`; it is not included in repository config. Use **Test webhook** to send a separate test message. A successful test confirms the configured endpoint accepts posts.
+
+Automatic messages are limited to recognized boss kills and castle ownership changes. Boss messages contain the boss, Normal/PK mode, local detection time, respawn duration, and estimated respawn time. Castle messages contain the castle, new owner, and previous owner. The first owner observed for a castle after starting the app is only a baseline and is not announced; repeated scans of the same owner are ignored. Character-name OCR, screenshots, raw OCR text, castle-location OCR, and other settings are never sent.
+
+Delivery runs in the background so a slow or failed request does not stop monitoring. The app accepts only HTTPS webhook URLs on `discord.com`, refuses redirects, and shows sanitized success/failure status without displaying the URL. If the webhook URL is exposed, remove or rotate it through Discord and replace it in the app settings.
 
 ### Add Bosses
 Edit `data/bosses.json`:
