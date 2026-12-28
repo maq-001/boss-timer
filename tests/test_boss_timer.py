@@ -15,17 +15,24 @@ from boss_timer_final import (
     RESPAWN_TIMES,
     announcement_region_for_window,
     build_respawn_queue,
+    CHARACTER_REGION,
+    fit_dialog_to_screen,
     fit_window_to_screen,
+    load_settings,
     make_kill_record,
     migrate_kill_log,
+    min_mask_pixels,
     normalize_character_ocr,
     normalize_woe_castle_name,
+    ocr_scale_for_height,
     parse_kill_record,
     parse_woe_announcement,
+    save_settings,
     timer_display_values,
+    ui_scale_for_screen,
     WOE_CASTLE_NAMES,
 )
-from window_capture import WindowGeometry, capture_frame_region
+from window_capture import WindowGeometry, capture_frame_region, region_to_frame_bbox
 
 
 WRAPPED_PVP_ANNOUNCEMENT = (
@@ -410,10 +417,91 @@ class CharacterOcrTests(unittest.TestCase):
 
 class ResponsiveUiTests(unittest.TestCase):
     def test_initial_geometry_fits_a_small_secondary_display(self):
-        self.assertEqual(fit_window_to_screen(640, 480), (608, 448))
+        width, height = fit_window_to_screen(640, 480)
+        self.assertLessEqual(width, 640)
+        self.assertLessEqual(height, 480)
 
-    def test_initial_geometry_uses_compact_preferred_size_on_larger_display(self):
-        self.assertEqual(fit_window_to_screen(2560, 1440), (760, 700))
+    def test_initial_geometry_is_about_ten_percent_of_screen_area(self):
+        for sw, sh, dpi in ((2560, 1440, 2.0), (1920, 1080, 1.0), (3840, 2160, 1.5)):
+            width, height = fit_window_to_screen(sw, sh, dpi)
+            fraction = width * height / (sw * sh)
+            self.assertAlmostEqual(fraction, 0.10, delta=0.01)
+
+    def test_ui_scale_is_clamped_and_dpi_aware(self):
+        self.assertAlmostEqual(ui_scale_for_screen(1920, 1080), 0.8)
+        self.assertAlmostEqual(ui_scale_for_screen(1280, 720), 0.8 * 0.8)
+        self.assertAlmostEqual(ui_scale_for_screen(3840, 2160, 2.0), 0.8)
+        self.assertAlmostEqual(ui_scale_for_screen(7680, 4320), 1.25 * 0.8)
+
+    def test_dialog_size_accepts_preferred_and_minimum(self):
+        self.assertEqual(
+            fit_dialog_to_screen(2560, 1440, preferred=(640, 320), minimum=(420, 240), margin=48),
+            (640, 320),
+        )
+        width, height = fit_dialog_to_screen(
+            400, 300, preferred=(640, 320), minimum=(420, 240), margin=48
+        )
+        self.assertEqual((width, height), (420, 252))
+
+    def test_select_client_dialog_opens_without_error(self):
+        import tkinter as tk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.root = root
+        fake = {
+            "hwnd": 0x1234,
+            "pid": 99,
+            "title": "Ragnarok : Zero Global",
+            "monitor_device": "\\\\.\\DISPLAY1",
+            "geometry": WindowGeometry(0x1234, (0, 0, 1924, 1260), (0, 0, 1924, 1260)),
+        }
+        with patch("boss_timer_final.WindowFinder.list_game_windows", return_value=[fake]):
+            app.select_window()
+            root.update()
+        dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+        self.assertEqual(len(dialogs), 1)
+        dialogs[0].destroy()
+
+    def test_character_region_is_fixed_client_pixels_for_any_window_size(self):
+        # The in-game label does not scale with window size; a proportional
+        # region missed it on non-1080p windows (e.g. 1924x1260).
+        self.assertEqual(CHARACTER_REGION, (22, 26, 120, 42))
+        geometry = WindowGeometry(1, (0, 0, 1924, 1260), (0, 0, 1924, 1260))
+        self.assertEqual(
+            region_to_frame_bbox(geometry, (1924, 1260), CHARACTER_REGION),
+            (22, 26, 120, 42),
+        )
+
+    def test_ocr_scale_tracks_crop_height_and_mask_gate_never_exceeds_base(self):
+        self.assertEqual(ocr_scale_for_height(16), 4)
+        self.assertEqual(ocr_scale_for_height(4), 8)
+        self.assertEqual(min_mask_pixels((405, 1728)), 80)
+        self.assertEqual(min_mask_pixels((1000, 3000)), 80)
+        self.assertLess(min_mask_pixels((270, 1152)), 80)
+
+    def test_always_on_top_setting_round_trips(self):
+        path = os.path.join(tempfile.mkdtemp(), "s.json")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path))
+        self.assertEqual(load_settings(path), {})
+        save_settings({"always_on_top": True}, path)
+        self.assertEqual(load_settings(path), {"always_on_top": True})
+
+    def test_toggle_warns_when_settings_cannot_be_saved(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.root = Mock()
+        app.pin_var = Mock(get=Mock(return_value=True))
+        app.settings = {}
+        with patch("boss_timer_final.save_settings", side_effect=OSError("denied")), \
+                patch("boss_timer_final.messagebox") as box:
+            app.toggle_always_on_top()
+        app.root.attributes.assert_called_with("-topmost", True)
+        box.showwarning.assert_called_once()
 
 
 class AnnouncementDetectionTests(unittest.TestCase):

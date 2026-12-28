@@ -37,6 +37,24 @@ DATA_DIR = os.path.join(APP_DIR, "data")
 BOSS_LIST_FILE = os.path.join(DATA_DIR, "bosses.json")
 KILL_LOG_FILE = os.path.join(DATA_DIR, "kill_log.json")
 
+SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+
+
+def load_settings(path=None):
+    try:
+        with open(path or SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings, path=None):
+    path = path or SETTINGS_FILE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2)
+
 # Tesseract path
 TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 if os.path.exists(TESSERACT_PATH):
@@ -400,17 +418,69 @@ def announcement_region_for_window(geometry):
     )
 
 
-def fit_window_to_screen(
+REFERENCE_SCREEN = (1920, 1080)
+COMPACT_FACTOR = 0.8
+CHARACTER_REGION = (22, 26, 120, 42)
+# The game's character-name label is anchored top-left in fixed client pixels
+# (it does not scale with window size), so this region must not be proportional.
+TARGET_WINDOW_AREA_FRACTION = 0.10
+MIN_WINDOW_SIZE = (300, 280)
+
+
+def ui_scale_for_screen(screen_width, screen_height, dpi_scale=1.0):
+    """UI scale relative to a 1920x1080 logical-pixel screen (clamped)."""
+    dpi_scale = dpi_scale if dpi_scale and dpi_scale > 0 else 1.0
+    logical_w = screen_width / dpi_scale
+    logical_h = screen_height / dpi_scale
+    ratio = min(logical_w / REFERENCE_SCREEN[0], logical_h / REFERENCE_SCREEN[1])
+    return max(0.8, min(1.25, ratio)) * COMPACT_FACTOR
+
+
+def fit_dialog_to_screen(
     screen_width,
     screen_height,
-    preferred=(760, 700),
-    minimum=(520, 420),
-    margin=32,
+    preferred=(560, 300),
+    minimum=(420, 240),
+    margin=48,
+    dpi_scale=1.0,
 ):
+    """Dialog size in physical px from logical preferred/minimum sizes."""
+    dpi_scale = dpi_scale if dpi_scale and dpi_scale > 0 else 1.0
     return (
-        min(preferred[0], max(minimum[0], screen_width - margin)),
-        min(preferred[1], max(minimum[1], screen_height - margin)),
+        round(min(preferred[0] * dpi_scale, max(minimum[0] * dpi_scale, screen_width - margin))),
+        round(min(preferred[1] * dpi_scale, max(minimum[1] * dpi_scale, screen_height - margin))),
     )
+
+
+def fit_window_to_screen(screen_width, screen_height, dpi_scale=1.0, margin=32):
+    """Window size (physical px) covering ~10% of the screen, never below a
+    minimum and never larger than the screen."""
+    dpi_scale = dpi_scale if dpi_scale and dpi_scale > 0 else 1.0
+    logical_w = screen_width / dpi_scale
+    logical_h = screen_height / dpi_scale
+    area = TARGET_WINDOW_AREA_FRACTION * logical_w * logical_h
+    width = (area * 0.9) ** 0.5
+    height = area / width
+    width = max(MIN_WINDOW_SIZE[0], width)
+    height = max(MIN_WINDOW_SIZE[1], height)
+    width = min(width, max(MIN_WINDOW_SIZE[0], logical_w - margin))
+    height = min(height, max(MIN_WINDOW_SIZE[1], logical_h - margin))
+    return round(width * dpi_scale), round(height * dpi_scale)
+
+
+def ocr_scale_for_height(crop_height, target_height=64, low=2, high=8):
+    """Upscale factor so the OCR input is about target_height px tall."""
+    if crop_height <= 0:
+        return low
+    return max(low, min(high, round(target_height / crop_height)))
+
+
+def min_mask_pixels(image_shape, base=80):
+    """Gold-pixel gate: never stricter than base, relaxed for small crops."""
+    ref_h = REFERENCE_SCREEN[1] * 0.375
+    ref_w = REFERENCE_SCREEN[0] * 0.90
+    area = image_shape[0] * image_shape[1]
+    return max(8, min(base, round(base * area / (ref_w * ref_h))))
 
 
 class WindowFinder:
@@ -425,13 +495,31 @@ class BossRespawnTimer:
     def __init__(self, root):
         self.root = root
         self.root.title("MaqTools-RO - Ragnarok Boss Timer")
+        self.settings = load_settings()
+        dpi_scale = self.root.winfo_fpixels("1i") / 96
+        base_dpi = self.root.winfo_fpixels("1i")
+        self.ui_scale = ui_scale_for_screen(
+            self.root.winfo_screenwidth(),
+            self.root.winfo_screenheight(),
+            dpi_scale,
+        )
+        # Tk point sizes follow tk scaling, so this scales every font at once.
+        self.root.tk.call("tk", "scaling", base_dpi / 72 * self.ui_scale)
+        px = dpi_scale * self.ui_scale
         width, height = fit_window_to_screen(
             self.root.winfo_screenwidth(),
             self.root.winfo_screenheight(),
+            dpi_scale,
         )
         self.root.geometry(f"{width}x{height}")
-        self.root.minsize(520, 420)
+        self.root.minsize(
+            round(MIN_WINDOW_SIZE[0] * dpi_scale),
+            round(MIN_WINDOW_SIZE[1] * dpi_scale),
+        )
         self.root.resizable(True, True)
+        self.root.attributes("-topmost", bool(self.settings.get("always_on_top")))
+        self.row_height = max(14, round(24 * px))
+        self.tree_min_width = round(240 * px)
         
         self.bosses = []
         self.kill_log = {}
@@ -497,8 +585,16 @@ class BossRespawnTimer:
         style.configure("TLabel", font=("Arial", 9))
         style.configure("TLabelframe.Label", font=("Arial", 9, "bold"))
         style.configure("TButton", font=("Arial", 9))
-        style.configure("Treeview", font=("Arial", 9), rowheight=26)
+        style.configure("Treeview", font=("Arial", 9), rowheight=self.row_height)
         style.configure("Treeview.Heading", font=("Arial", 9, "bold"), padding=(4, 2))
+
+        self.pin_var = tk.BooleanVar(value=bool(self.settings.get("always_on_top")))
+        ttk.Checkbutton(
+            self.root,
+            text="Always on top",
+            variable=self.pin_var,
+            command=self.toggle_always_on_top,
+        ).pack(side=tk.TOP, anchor=tk.E, padx=6)
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True)
@@ -507,13 +603,13 @@ class BossRespawnTimer:
         self.notebook.add(self.boss_tab, text="Boss Timers")
         self.notebook.add(self.woe_tab, text="WoE Castles")
 
-        step1_frame = ttk.LabelFrame(self.boss_tab, text="STEP 1: Select Window", padding=7)
+        step1_frame = ttk.LabelFrame(self.boss_tab, text="Window", padding=4)
         step1_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
         self.select_button = ttk.Button(
             step1_frame,
-            text="1. Select Ragnarok Client",
+            text="Select Client",
             command=self.select_window,
-            width=20,
+            width=13,
         )
         self.select_button.pack(side=tk.LEFT, padx=3)
         self.window_label = ttk.Label(
@@ -532,15 +628,15 @@ class BossRespawnTimer:
             pady=(3, 0),
         )
 
-        step2_frame = ttk.LabelFrame(self.boss_tab, text="STEP 2: Start Monitoring", padding=7)
+        step2_frame = ttk.LabelFrame(self.boss_tab, text="Monitoring", padding=4)
         step2_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
         btn2_frame = ttk.Frame(step2_frame)
         btn2_frame.pack(fill=tk.X)
         self.monitor_btn = ttk.Button(
             btn2_frame,
-            text="2. Start Monitoring",
+            text="Start Monitoring",
             command=self.toggle_monitoring,
-            width=20,
+            width=15,
             state=tk.DISABLED,
         )
         self.monitor_btn.pack(side=tk.LEFT, padx=3)
@@ -598,7 +694,7 @@ class BossRespawnTimer:
         self.tree = ttk.Treeview(
             table_frame,
             columns=("Order", "Boss", "Mode", "Respawn", "Remaining"),
-            height=13,
+            height=5,
             yscrollcommand=scroll.set,
         )
         scroll.config(command=self.tree.yview)
@@ -609,11 +705,11 @@ class BossRespawnTimer:
         self.tree.heading("Respawn", text="Respawn")
         self.tree.heading("Remaining", text="In")
         self.tree.column("#0", width=0, stretch=False)
-        self.tree.column("Order", width=76, minwidth=64, anchor=tk.CENTER, stretch=False)
-        self.tree.column("Boss", width=150, minwidth=105, anchor=tk.W, stretch=True)
-        self.tree.column("Mode", width=75, minwidth=60, anchor=tk.CENTER, stretch=False)
-        self.tree.column("Respawn", width=85, minwidth=70, anchor=tk.CENTER, stretch=False)
-        self.tree.column("Remaining", width=85, minwidth=74, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Order", width=60, minwidth=36, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Boss", width=90, minwidth=60, anchor=tk.W, stretch=True)
+        self.tree.column("Mode", width=50, minwidth=34, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Respawn", width=55, minwidth=40, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Remaining", width=50, minwidth=36, anchor=tk.CENTER, stretch=False)
         self.tree.pack(fill=tk.BOTH, expand=True)
 
         self.tree_items = {}
@@ -723,6 +819,18 @@ class BossRespawnTimer:
         self.root.bind("<Configure>", self._resize_ui_to_window)
         self.root.after_idle(self._resize_ui_to_window)
 
+    def toggle_always_on_top(self):
+        enabled = bool(self.pin_var.get())
+        self.root.attributes("-topmost", enabled)
+        self.settings["always_on_top"] = enabled
+        try:
+            save_settings(self.settings)
+        except OSError as exc:
+            messagebox.showwarning(
+                "Settings not saved",
+                f"Always on top applies now but could not be saved: {exc}",
+            )
+
     def _resize_ui_to_window(self, event=None):
         if event is not None and event.widget is not self.root:
             return
@@ -742,13 +850,13 @@ class BossRespawnTimer:
                 wraplength=max(80, (self.woe_tab.winfo_width() - 100) // 4)
             )
 
-        tree_width = max(405, self.tree.winfo_width() - 2)
-        order_width = max(64, int(tree_width * 0.16))
-        boss_width = max(105, int(tree_width * 0.31))
-        mode_width = max(60, int(tree_width * 0.14))
-        respawn_width = max(70, int(tree_width * 0.17))
+        tree_width = max(self.tree_min_width, self.tree.winfo_width() - 2)
+        order_width = max(34, int(tree_width * 0.16))
+        boss_width = max(56, int(tree_width * 0.31))
+        mode_width = max(32, int(tree_width * 0.14))
+        respawn_width = max(38, int(tree_width * 0.17))
         remaining_width = max(
-            74,
+            34,
             tree_width - order_width - boss_width - mode_width - respawn_width,
         )
         self.tree.column("Order", width=order_width)
@@ -776,12 +884,13 @@ class BossRespawnTimer:
         select_win.title("Select Ragnarok Client")
         select_win.transient(self.root)
         select_win.update_idletasks()
-        width, height = fit_window_to_screen(
+        width, height = fit_dialog_to_screen(
             select_win.winfo_screenwidth(),
             select_win.winfo_screenheight(),
-            preferred=(900, 460),
-            minimum=(520, 360),
+            preferred=(640, 320),
+            minimum=(420, 240),
             margin=48,
+            dpi_scale=select_win.winfo_fpixels("1i") / 96,
         )
         select_win.geometry(f"{width}x{height}")
 
@@ -903,13 +1012,13 @@ class BossRespawnTimer:
         
         if self.monitoring:
             self.monitoring_label.config(text="Running", foreground="green")
-            self.monitor_btn.config(text="2. Stop Monitoring")
+            self.monitor_btn.config(text="Stop Monitoring")
             monitor_thread = threading.Thread(target=self.monitor_screen, daemon=True)
             monitor_thread.start()
         else:
             self.monitoring = False
             self.monitoring_label.config(text="Stopped", foreground="red")
-            self.monitor_btn.config(text="2. Start Monitoring")
+            self.monitor_btn.config(text="Start Monitoring")
     
     def monitor_screen(self):
         """Main monitoring loop"""
@@ -951,7 +1060,7 @@ class BossRespawnTimer:
                         capture_error = str(error)
 
                 geometry = get_window_geometry(window["hwnd"])
-                char_region = (22, 26, 120, 42)
+                char_region = CHARACTER_REGION
                 announce_region = announcement_region_for_window(geometry)
 
                 frame_image = None
@@ -1042,7 +1151,7 @@ class BossRespawnTimer:
 
     def monitoring_failed(self, error):
         self.monitoring_label.config(text=f"Capture failed: {error}", foreground="red")
-        self.monitor_btn.config(text="2. Start Monitoring")
+        self.monitor_btn.config(text="Start Monitoring")
     
     def extract_text(self, img):
         """Recognize the configured character name without accepting overlay text."""
@@ -1054,7 +1163,11 @@ class BossRespawnTimer:
             "-c tessedit_char_whitelist="
             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
         )
-        for scale in (4, 8):
+        scales = [4, 8]
+        adaptive = ocr_scale_for_height(gray.shape[0])
+        if adaptive not in scales:
+            scales.append(adaptive)
+        for scale in scales:
             enlarged = cv2.resize(
                 gray,
                 None,
@@ -1080,7 +1193,8 @@ class BossRespawnTimer:
         lower_gold = np.array([8, 45, 75])
         upper_gold = np.array([40, 255, 255])
         mask = cv2.inRange(img_hsv, lower_gold, upper_gold)
-        if cv2.countNonZero(mask) < 80:
+        min_pixels = min_mask_pixels(mask.shape)
+        if cv2.countNonZero(mask) < min_pixels:
             return None
 
         text_mask = cv2.inRange(
@@ -1088,14 +1202,15 @@ class BossRespawnTimer:
             np.array([18, 180, 150]),
             np.array([36, 255, 255]),
         )
-        if cv2.countNonZero(text_mask) >= 80:
+        if cv2.countNonZero(text_mask) >= min_pixels:
             mask = text_mask
 
+        scale = ocr_scale_for_height(mask.shape[0], target_height=1215, low=3, high=4)
         enlarged = cv2.resize(
             mask,
             None,
-            fx=3,
-            fy=3,
+            fx=scale,
+            fy=scale,
             interpolation=cv2.INTER_CUBIC,
         )
         text = pytesseract.image_to_string(enlarged, config="--psm 6 --oem 3")

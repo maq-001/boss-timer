@@ -7,3 +7,4 @@ debug_*.png
 debug_coords/
 diagnostics/
 test_captures/
+data/settings.json

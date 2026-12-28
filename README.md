@@ -183,3 +183,9 @@ Respawn durations:
 python boss_timer_final.py
 ```
 
+
+## Compact UI and resolution scaling
+
+- **Always on top** checkbox pins the window; the choice is saved in `data/settings.json`.
+- The UI scales from a 1920x1080 (logical pixels) reference using screen size and DPI; fonts, row height and default window size shrink/grow accordingly.
+- The window defaults to about 10% of the screen area. The announcement OCR region is proportional to the game window; the character-name region stays in fixed client pixels (the game label does not scale), and OCR upscaling adapts to the captured crop size.
