@@ -12,6 +12,7 @@ from window_capture import (
     find_occluding_window,
     format_window_details,
     format_window_identity,
+    get_window_work_area,
     list_ragnarok_windows,
     region_to_physical_bbox,
     region_to_frame_bbox,
@@ -31,6 +32,17 @@ class WindowCaptureTests(unittest.TestCase):
             region_to_physical_bbox(self.geometry, (10, 50, 250, 110)),
             (934, 752, 1408, 871),
         )
+
+    def test_window_work_area_uses_the_owner_monitor_bounds(self):
+        with patch("window_capture.win32api.MonitorFromWindow", return_value=42) as monitor, \
+                patch(
+                    "window_capture.win32api.GetMonitorInfo",
+                    return_value={"Work": (100, 50, 1900, 1040)},
+                ) as info:
+            self.assertEqual(get_window_work_area(266312), (100, 50, 1900, 1040))
+
+        monitor.assert_called_once_with(266312, 2)
+        info.assert_called_once_with(42)
 
     def test_capture_uses_physical_bbox_across_all_monitors(self):
         with patch("window_capture.ImageGrab.grab", return_value="image") as grab:

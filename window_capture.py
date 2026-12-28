@@ -11,6 +11,7 @@ from ctypes import wintypes
 
 import numpy as np
 import win32api
+import win32con
 import win32gui
 import win32process
 from PIL import Image, ImageGrab
@@ -169,6 +170,31 @@ def get_window_geometry(hwnd):
         raise ValueError("The selected game window has invalid bounds")
 
     return WindowGeometry(hwnd, tuple(physical_bounds), logical_bounds)
+
+
+def get_window_work_area(hwnd):
+    """Return the usable desktop bounds for the monitor containing a window."""
+    monitor = win32api.MonitorFromWindow(hwnd, 2)
+    return tuple(win32api.GetMonitorInfo(monitor)["Work"])
+
+
+def get_root_window_handle(hwnd):
+    """Return the owning top-level HWND for a widget or child window."""
+    return win32gui.GetAncestor(hwnd, win32con.GA_ROOT)
+
+
+def position_window(hwnd, left, top):
+    """Move a top-level window to physical screen coordinates without resizing."""
+    hwnd = get_root_window_handle(hwnd)
+    win32gui.SetWindowPos(
+        hwnd,
+        None,
+        left,
+        top,
+        0,
+        0,
+        win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE,
+    )
 
 
 def region_to_physical_bbox(geometry, logical_region):

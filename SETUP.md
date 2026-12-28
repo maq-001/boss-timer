@@ -64,7 +64,7 @@ python boss_timer_final.py
 
 The app uses Windows Graphics Capture for the selected game HWND when available, which can read an occluded window without taking focus. Its frame pool resizes when the client size changes, including after moving it between differently scaled displays. Windows may show a yellow capture border. If that API is unavailable or the game does not provide usable frames, the app uses screen capture only while both OCR regions are unobstructed; otherwise it waits and identifies the covering window. Keep the game open and not minimized.
 
-The picker includes smaller client windows and reports their display, physical bounds, display resolution, and DPI when a row is selected. The timer window adapts to the current screen, wraps long client/status labels, and keeps timer rows readable with scrolling on shorter screens.
+The picker includes smaller client windows and reports their display, physical bounds, display resolution, and DPI when a row is selected. Its client list scrolls independently while the confirmation action stays in a fixed footer, and the dialog is sized and centered within the monitor's usable work area. The timer window adapts to the current screen, wraps long client/status labels, and keeps timer rows readable with scrolling on shorter screens.
 
 4. **View Timers**
    - Each recorded Normal or PK timer appears on its own queue row

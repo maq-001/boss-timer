@@ -8,8 +8,11 @@ from window_capture import (
     find_occluding_window,
     format_window_details,
     get_window_geometry,
+    get_root_window_handle,
+    get_window_work_area,
     is_valid_game_window,
     list_ragnarok_windows,
+    position_window,
     region_to_physical_bbox,
 )
 
@@ -446,9 +449,11 @@ def fit_dialog_to_screen(
 ):
     """Dialog size in physical px from logical preferred/minimum sizes."""
     dpi_scale = dpi_scale if dpi_scale and dpi_scale > 0 else 1.0
+    available_width = max(1, screen_width - round(margin * dpi_scale))
+    available_height = max(1, screen_height - round(margin * dpi_scale))
     return (
-        round(min(preferred[0] * dpi_scale, max(minimum[0] * dpi_scale, screen_width - margin))),
-        round(min(preferred[1] * dpi_scale, max(minimum[1] * dpi_scale, screen_height - margin))),
+        round(min(max(preferred[0], minimum[0]) * dpi_scale, available_width)),
+        round(min(max(preferred[1], minimum[1]) * dpi_scale, available_height)),
     )
 
 
@@ -884,45 +889,62 @@ class BossRespawnTimer:
         select_win.title("Select Ragnarok Client")
         select_win.transient(self.root)
         select_win.update_idletasks()
+        work_left, work_top, work_right, work_bottom = get_window_work_area(
+            self.root.winfo_id()
+        )
+        work_width = work_right - work_left
+        work_height = work_bottom - work_top
+        dpi_scale = select_win.winfo_fpixels("1i") / 96
         width, height = fit_dialog_to_screen(
-            select_win.winfo_screenwidth(),
-            select_win.winfo_screenheight(),
+            work_width,
+            work_height,
             preferred=(640, 320),
             minimum=(420, 240),
             margin=48,
-            dpi_scale=select_win.winfo_fpixels("1i") / 96,
+            dpi_scale=dpi_scale,
         )
-        select_win.geometry(f"{width}x{height}")
+        x = work_left + (work_width - width) // 2
+        y = work_top + (work_height - height) // 2
+        select_win.geometry(f"{width}x{height}+{x}+{y}")
 
-        ttk.Label(
+        header = ttk.Label(
             select_win,
-            text="Choose the game client by display, physical size/position, PID and HWND. Select a row to see its full process path.",
+            text="Select a client to inspect its full path, then choose it to monitor.",
             font=("Arial", 9, "bold"),
             wraplength=width - 28,
             justify=tk.LEFT,
-        ).pack(fill=tk.X, padx=12, pady=8)
+        )
+        header.grid(row=0, column=0, sticky="ew", padx=12, pady=8)
         
         frame = ttk.Frame(select_win)
-        frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        frame.grid(row=1, column=0, sticky="nsew", padx=10, pady=4)
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(0, weight=1)
         scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        scroll.grid(row=0, column=1, sticky="ns")
+        column_space = max(1, width - 56)
+        display_width = round(column_space * 0.18)
+        position_width = round(column_space * 0.42)
+        pid_width = round(column_space * 0.15)
+        hwnd_width = column_space - display_width - position_width - pid_width
         client_tree = ttk.Treeview(
             frame,
             columns=("Display", "Size / Position", "PID", "HWND"),
             show="headings",
             selectmode="browse",
             yscrollcommand=scroll.set,
+            height=1,
         )
         scroll.config(command=client_tree.yview)
         client_tree.heading("Display", text="Display")
         client_tree.heading("Size / Position", text="Physical size / position")
         client_tree.heading("PID", text="PID")
         client_tree.heading("HWND", text="HWND")
-        client_tree.column("Display", width=90, minwidth=70, stretch=False)
-        client_tree.column("Size / Position", width=max(180, int(width * 0.42)), minwidth=150)
-        client_tree.column("PID", width=80, minwidth=65, stretch=False)
-        client_tree.column("HWND", width=110, minwidth=85, stretch=False)
-        client_tree.pack(fill=tk.BOTH, expand=True)
+        client_tree.column("Display", width=display_width, minwidth=max(1, round(display_width * 0.6)), stretch=False)
+        client_tree.column("Size / Position", width=position_width, minwidth=max(1, round(position_width * 0.6)))
+        client_tree.column("PID", width=pid_width, minwidth=max(1, round(pid_width * 0.6)), stretch=False)
+        client_tree.column("HWND", width=hwnd_width, minwidth=max(1, round(hwnd_width * 0.6)), stretch=False)
+        client_tree.grid(row=0, column=0, sticky="nsew")
         
         for i, w in enumerate(named_windows):
             left, top, right, bottom = w["geometry"].physical_bounds
@@ -939,27 +961,44 @@ class BossRespawnTimer:
                 ),
             )
 
-        details = ttk.Label(
-            select_win,
-            text="Select a client to view its process path and physical bounds.",
+        footer = ttk.Frame(select_win)
+        footer.grid(row=2, column=0, sticky="ew", padx=10, pady=(4, 8))
+        footer.columnconfigure(0, weight=1)
+        details_frame = ttk.Frame(footer)
+        details_frame.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        details_frame.columnconfigure(0, weight=1)
+        details = tk.Text(
+            details_frame,
+            height=1,
+            wrap=tk.WORD,
             font=("Arial", 8),
-            justify=tk.LEFT,
-            anchor=tk.W,
-            wraplength=width - 28,
+            relief=tk.FLAT,
+            borderwidth=0,
+            state=tk.DISABLED,
         )
-        details.pack(fill=tk.X, padx=12, pady=4)
+        details.grid(row=0, column=0, sticky="ew")
+        details_scroll = ttk.Scrollbar(details_frame, orient=tk.VERTICAL, command=details.yview)
+        details_scroll.grid(row=0, column=1, sticky="ns")
+        details.configure(yscrollcommand=details_scroll.set)
+        details.configure(state=tk.NORMAL)
+        details.insert("1.0", "Select a client to view its process path and physical bounds.")
+        details.configure(state=tk.DISABLED)
+
+        actions = ttk.Frame(footer)
+        actions.grid(row=1, column=0, sticky="ew")
+        actions.columnconfigure(0, weight=1)
 
         def update_details(_event=None):
             selection = client_tree.selection()
             if selection:
-                details.config(text=format_window_details(named_windows[int(selection[0])]))
-
-        def resize_details(event):
-            if event.widget is select_win:
-                details.configure(wraplength=max(260, event.width - 28))
+                details.configure(state=tk.NORMAL)
+                details.delete("1.0", tk.END)
+                details.insert("1.0", format_window_details(named_windows[int(selection[0])]))
+                details.configure(state=tk.DISABLED)
 
         client_tree.bind("<<TreeviewSelect>>", update_details)
-        select_win.bind("<Configure>", resize_details)
+        select_win.columnconfigure(0, weight=1)
+        select_win.rowconfigure(1, weight=1)
         
         def confirm():
             selection = client_tree.selection()
@@ -996,11 +1035,24 @@ class BossRespawnTimer:
             select_win.destroy()
         
         ttk.Button(
-            select_win,
+            actions,
             text="Use Selected Client",
             command=confirm,
             width=26,
-        ).pack(pady=8)
+        ).grid(row=0, column=1, sticky="e")
+        select_win.update_idletasks()
+        select_win.update()
+        select_win.geometry(f"{width}x{height}")
+        select_win.update_idletasks()
+        dialog_hwnd = get_root_window_handle(select_win.winfo_id())
+        bounds = get_window_geometry(dialog_hwnd).physical_bounds
+        dialog_width = bounds[2] - bounds[0]
+        dialog_height = bounds[3] - bounds[1]
+        x = work_left + max(0, (work_width - dialog_width) // 2)
+        y = work_top + max(0, (work_height - dialog_height) // 2)
+        x = min(x, max(work_left, work_right - dialog_width))
+        y = min(y, max(work_top, work_bottom - dialog_height))
+        position_window(select_win.winfo_id(), x, y)
     
     def toggle_monitoring(self):
         """Start/stop monitoring"""

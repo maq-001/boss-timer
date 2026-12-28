@@ -32,7 +32,13 @@ from boss_timer_final import (
     ui_scale_for_screen,
     WOE_CASTLE_NAMES,
 )
-from window_capture import WindowGeometry, capture_frame_region, region_to_frame_bbox
+from window_capture import (
+    WindowGeometry,
+    capture_frame_region,
+    get_window_geometry,
+    get_root_window_handle,
+    region_to_frame_bbox,
+)
 
 
 WRAPPED_PVP_ANNOUNCEMENT = (
@@ -441,7 +447,20 @@ class ResponsiveUiTests(unittest.TestCase):
         width, height = fit_dialog_to_screen(
             400, 300, preferred=(640, 320), minimum=(420, 240), margin=48
         )
-        self.assertEqual((width, height), (420, 252))
+        self.assertEqual((width, height), (352, 252))
+
+    def test_dialog_size_stays_within_available_high_dpi_work_area(self):
+        width, height = fit_dialog_to_screen(
+            500,
+            320,
+            preferred=(640, 320),
+            minimum=(420, 240),
+            margin=48,
+            dpi_scale=1.5,
+        )
+        self.assertEqual((width, height), (428, 248))
+        self.assertLessEqual(width, 500 - round(48 * 1.5))
+        self.assertLessEqual(height, 320 - round(48 * 1.5))
 
     def test_select_client_dialog_opens_without_error(self):
         import tkinter as tk
@@ -451,9 +470,24 @@ class ResponsiveUiTests(unittest.TestCase):
         except tk.TclError as exc:
             self.skipTest(f"Tk unavailable: {exc}")
         self.addCleanup(root.destroy)
-        root.withdraw()
+        root.geometry("220x100+0+0")
+        root.deiconify()
+        root.update()
+        dpi_scale = root.winfo_fpixels("1i") / 96
+        root.tk.call(
+            "tk",
+            "scaling",
+            root.winfo_fpixels("1i") / 72
+            * ui_scale_for_screen(
+                root.winfo_screenwidth(),
+                root.winfo_screenheight(),
+                dpi_scale,
+            ),
+        )
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.root = root
+        app.selected_window = None
+        app.monitoring = False
         fake = {
             "hwnd": 0x1234,
             "pid": 99,
@@ -461,11 +495,42 @@ class ResponsiveUiTests(unittest.TestCase):
             "monitor_device": "\\\\.\\DISPLAY1",
             "geometry": WindowGeometry(0x1234, (0, 0, 1924, 1260), (0, 0, 1924, 1260)),
         }
-        with patch("boss_timer_final.WindowFinder.list_game_windows", return_value=[fake]):
+        with patch("boss_timer_final.WindowFinder.list_game_windows", return_value=[fake]), \
+                patch("boss_timer_final.get_window_work_area", return_value=(0, 0, 500, 320)):
             app.select_window()
             root.update()
         dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
         self.assertEqual(len(dialogs), 1)
+        dialog = dialogs[0]
+        dialog_hwnd = get_root_window_handle(dialog.winfo_id())
+        bounds = get_window_geometry(dialog_hwnd).physical_bounds
+        self.assertGreaterEqual(bounds[0], 0)
+        self.assertGreaterEqual(bounds[1], 0)
+        self.assertLessEqual(bounds[2], 500)
+        self.assertLessEqual(bounds[3], 320)
+        buttons = []
+        client_trees = []
+
+        def find_confirm_button(widget):
+            if widget.winfo_class() == "TButton":
+                if widget.cget("text") == "Use Selected Client":
+                    buttons.append(widget)
+            if widget.winfo_class() == "Treeview":
+                client_trees.append(widget)
+            for child in widget.winfo_children():
+                find_confirm_button(child)
+
+        find_confirm_button(dialog)
+        self.assertEqual(len(client_trees), 1)
+        self.assertEqual(client_trees[0].get_children(), ("0",))
+        self.assertEqual(len(buttons), 1)
+        self.assertTrue(buttons[0].winfo_ismapped())
+        self.assertLessEqual(
+            buttons[0].winfo_rooty() + buttons[0].winfo_height(),
+            dialog.winfo_rooty() + dialog.winfo_height(),
+        )
+        self.assertIsNone(app.selected_window)
+        self.assertFalse(app.monitoring)
         dialogs[0].destroy()
 
     def test_character_region_is_fixed_client_pixels_for_any_window_size(self):
