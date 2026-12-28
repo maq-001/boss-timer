@@ -7,14 +7,26 @@ import re
 import threading
 from datetime import datetime
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 WEBHOOK_PATH = re.compile(r"^/api/webhooks/\d+/[A-Za-z0-9._-]+$")
+WEBHOOK_URL_IN_MESSAGE = re.compile(
+    r"https?://[^\s\"'<>]*/api/webhooks/\d+/[A-Za-z0-9._~-]+"
+    r"(?:[?#][^\s\"'<>]*)?",
+    re.IGNORECASE,
+)
+WEBHOOK_PATH_IN_MESSAGE = re.compile(
+    r"/api/webhooks/\d+/[A-Za-z0-9._~-]+(?:[?#][^\s\"'<>]*)?",
+    re.IGNORECASE,
+)
 DEFAULT_TIMEOUT = 5
 MAX_PENDING_POSTS = 8
 MAX_CONTENT_LENGTH = 2000
+DISCORD_USER_AGENT = (
+    "DiscordBot (https://github.com/maq-001/boss-timer, 0.1.0-alpha.6)"
+)
 
 
 class WebhookError(Exception):
@@ -225,15 +237,58 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
-def _server_error_code(error):
+def _sanitize_server_message(message, url):
+    if not isinstance(message, str):
+        return None
+    token = urlsplit(url).path.rsplit("/", 1)[-1]
+    message = unquote(message)
+    message = re.sub(
+        re.escape(url),
+        "[webhook URL redacted]",
+        message,
+        flags=re.IGNORECASE,
+    )
+    message = WEBHOOK_URL_IN_MESSAGE.sub(
+        "[webhook URL redacted]",
+        message,
+    )
+    message = WEBHOOK_PATH_IN_MESSAGE.sub(
+        "[webhook URL redacted]",
+        message,
+    )
+    if token:
+        message = re.sub(
+            re.escape(token),
+            "[redacted]",
+            message,
+            flags=re.IGNORECASE,
+        )
+    message = "".join(
+        character if character.isprintable() else " "
+        for character in message
+    )
+    message = " ".join(message.split())
+    message = message[:200]
+    if (
+        url.casefold() in message.casefold()
+        or (token and re.search(re.escape(token), message, re.IGNORECASE))
+    ):
+        return None
+    return message or None
+
+
+def _server_error_details(error, url):
     try:
         response = json.loads(error.read(8192))
     except (OSError, http.client.HTTPException, ValueError, RecursionError):
-        return None
+        return None, None
     if not isinstance(response, dict):
-        return None
+        return None, None
     code = response.get("code")
-    return code if isinstance(code, int) and not isinstance(code, bool) else None
+    if not isinstance(code, int) or isinstance(code, bool):
+        code = None
+    message = _sanitize_server_message(response.get("message"), url)
+    return code, message
 
 
 def post_webhook(url, payload, timeout=DEFAULT_TIMEOUT):
@@ -248,7 +303,10 @@ def post_webhook(url, payload, timeout=DEFAULT_TIMEOUT):
     request = Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": DISCORD_USER_AGENT,
+        },
         method="POST",
     )
     opener = build_opener(_NoRedirectHandler)
@@ -263,12 +321,13 @@ def post_webhook(url, payload, timeout=DEFAULT_TIMEOUT):
     except HTTPError as error:
         if 300 <= error.code < 400:
             raise WebhookError("Discord webhook redirect was refused.") from None
-        response_code = _server_error_code(error)
-        detail = (
-            f" (response code {response_code})"
-            if response_code is not None
-            else ""
-        )
+        response_code, response_message = _server_error_details(error, url)
+        details = []
+        if response_code is not None:
+            details.append(f"response code {response_code}")
+        if response_message:
+            details.append(response_message)
+        detail = f" ({': '.join(details)})" if details else ""
         raise WebhookError(
             f"Discord webhook returned HTTP {error.code}{detail}."
         ) from None

@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from discord_webhook import (
     DiscordWebhookWorker,
+    DISCORD_USER_AGENT,
     MAX_CONTENT_LENGTH,
     WebhookError,
     build_boss_payloads,
@@ -172,6 +173,11 @@ class DiscordWebhookTests(unittest.TestCase):
         self.assertEqual(handler_type.__name__, "_NoRedirectHandler")
         request = opener.open.call_args.args[0]
         self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(
+            request.get_header("User-agent"),
+            DISCORD_USER_AGENT,
+        )
+        self.assertEqual(request.get_header("Content-type"), "application/json")
         self.assertEqual(json.loads(request.data), build_test_payload())
         self.assertEqual(opener.open.call_args.kwargs["timeout"], 3)
 
@@ -205,28 +211,32 @@ class DiscordWebhookTests(unittest.TestCase):
         self.assertNotIn("test-placeholder-token", str(raised.exception))
 
     def test_http_error_shows_only_numeric_server_code(self):
+        token = "test-placeholder-token"
+        response = {
+            "code": 50013,
+            "message": f"Forbidden for {WEBHOOK_URL}; token={token}",
+            "debug": f"raw body containing {WEBHOOK_URL}",
+        }
         opener = Mock()
         opener.open.side_effect = HTTPError(
             WEBHOOK_URL,
             403,
             "Forbidden",
             {"Content-Type": "application/json"},
-            io.BytesIO(json.dumps({
-                "code": 50013,
-                "message": f"Denied for {WEBHOOK_URL}",
-            }).encode("utf-8")),
+            io.BytesIO(json.dumps(response).encode("utf-8")),
         )
         with patch("discord_webhook.build_opener", return_value=opener):
             with self.assertRaisesRegex(
                 WebhookError,
-                "returned HTTP 403 \\(response code 50013\\)",
+                "returned HTTP 403 \\(response code 50013: Forbidden for "
+                "\\[webhook URL redacted\\]; token=\\[redacted\\]\\)",
             ) as raised:
                 post_webhook(WEBHOOK_URL, build_test_payload())
 
         message = str(raised.exception)
         self.assertNotIn(WEBHOOK_URL, message)
-        self.assertNotIn("test-placeholder-token", message)
-        self.assertNotIn("Denied for", message)
+        self.assertNotIn(token, message)
+        self.assertNotIn("raw body", message)
 
     def test_timeout_is_reported_without_url_or_token(self):
         opener = Mock()
