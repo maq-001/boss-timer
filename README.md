@@ -114,7 +114,7 @@ Open **Discord settings**, paste the webhook URL into **Discord webhook URL** (d
 
 Automatic messages are limited to recognized boss kills and confirmed castle ownership changes. A boss message includes the kill details plus the full current recorded respawn queue, with READY and upcoming timers in the same order as the app. A castle-change message includes the changed owner and the full roster of tracked castles with their latest known owners; castles not yet recognized in this run are marked Unknown. The first owner observed for a castle after starting the app is only a baseline and is not announced; repeated scans of the same owner are ignored. Oversized snapshots are split into ordered messages at entry boundaries; an individual entry that cannot fit is reported as an error rather than truncated. Character-name OCR, screenshots, raw OCR text, castle-location OCR, and other settings are never sent.
 
-Delivery runs in the background so a slow or failed request does not stop monitoring. The app accepts only HTTPS webhook URLs on `discord.com`, refuses redirects, and shows sanitized success/failure status without displaying the URL. If the webhook URL is exposed, remove or rotate it through Discord and replace it in the app settings.
+Delivery runs in the background so a slow or failed request does not stop monitoring. The app accepts only HTTPS webhook URLs on `discord.com`, refuses redirects, and shows sanitized success/failure status without displaying the URL. HTTP errors may include the server's numeric JSON error code, but never its response message, webhook URL, or token. If the webhook URL is exposed, remove or rotate it through Discord and replace it in the app settings.
 
 ### Add Bosses
 Edit `data/bosses.json`:
