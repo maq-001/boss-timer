@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import pytesseract
 
+from discord_webhook import WebhookError
 from boss_timer_final import (
     BossRespawnTimer,
     RESPAWN_TIMES,
@@ -139,7 +140,15 @@ class KillLogTests(unittest.TestCase):
 
     def test_normal_and_pk_kills_use_separate_exact_duration_records(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
-        app.kill_log = {}
+        app.bosses = ["Amon Ra", "Orc Hero", "Unrecorded"]
+        app.kill_log = {
+            "Orc Hero": {
+                "normal": make_kill_record(
+                    datetime.now() - timedelta(days=1),
+                    "normal",
+                )
+            }
+        }
         app.tree_items = {"Amon Ra": "row-1"}
         app.tree = FakeTree()
         app.save_kill_log = Mock()
@@ -175,7 +184,56 @@ class KillLogTests(unittest.TestCase):
         app.log_boss_kill("Amon Ra", "pk")
         self.assertEqual(app.save_kill_log.call_count, 2)
         self.assertEqual(app._queue_discord_notification.call_count, 2)
-        self.assertIn("Boss detected: Amon Ra", app._queue_discord_notification.call_args.args[0]["content"])
+        first_snapshot = "\n".join(
+            payload["content"]
+            for payload in app._queue_discord_notification.call_args_list[0].args[0]
+        )
+        self.assertIn("READY | Orc Hero (Normal)", first_snapshot)
+        self.assertIn("NEXT | Amon Ra (Normal)", first_snapshot)
+        second_snapshot = "\n".join(
+            payload["content"]
+            for payload in app._queue_discord_notification.call_args_list[1].args[0]
+        )
+        ordered_rows = (
+            "READY | Orc Hero (Normal)",
+            "NEXT | Amon Ra (PK)",
+            "AFTER | Amon Ra (Normal)",
+        )
+        self.assertTrue(all(row in second_snapshot for row in ordered_rows))
+        self.assertEqual(
+            [second_snapshot.index(row) for row in ordered_rows],
+            sorted(second_snapshot.index(row) for row in ordered_rows),
+        )
+        self.assertNotIn("Unrecorded", second_snapshot)
+        self.assertIn("Boss kill: Amon Ra (PK)", second_snapshot)
+
+    def test_oversized_boss_snapshot_reports_error_without_stopping_kill_logging(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.bosses = ["Amon Ra"]
+        app.kill_log = {}
+        app.tree_items = {}
+        app.save_kill_log = Mock()
+        app.root = Mock()
+        app.last_detected_timer = None
+        app.last_detection_time = None
+        app.settings = {"discord_enabled": True, "discord_webhook_url": "local"}
+        app._closing = False
+        app._queue_discord_notification = Mock()
+        app._discord_delivery_result = Mock()
+
+        with patch(
+            "boss_timer_final.build_boss_payloads",
+            side_effect=WebhookError("A Discord update row exceeds the message limit."),
+        ):
+            app.log_boss_kill("Amon Ra", "normal")
+
+        app.save_kill_log.assert_called_once()
+        app._queue_discord_notification.assert_not_called()
+        app._discord_delivery_result.assert_called_once_with(
+            "boss",
+            False,
+            "A Discord update row exceeds the message limit.",
+        )
 
     def test_legacy_records_migrate_to_their_mode_and_new_durations(self):
         normal_kill = datetime(2026, 1, 2, 12, 30)
@@ -466,6 +524,125 @@ class ResponsiveUiTests(unittest.TestCase):
         self.assertEqual((width, height), (428, 248))
         self.assertLessEqual(width, 500 - round(48 * 1.5))
         self.assertLessEqual(height, 320 - round(48 * 1.5))
+
+    def test_discord_dialog_size_fits_compact_work_area(self):
+        self.assertEqual(
+            fit_dialog_to_screen(
+                318,
+                220,
+                preferred=(420, 200),
+                minimum=(300, 144),
+                margin=40,
+                dpi_scale=1.6,
+            ),
+            (254, 156),
+        )
+
+    def test_discord_dialog_keeps_controls_visible_and_actions_wired(self):
+        import tkinter as tk
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        base_dpi = root.winfo_fpixels("1i")
+        dpi_scale = base_dpi / 96
+        root.tk.call(
+            "tk",
+            "scaling",
+            base_dpi / 72
+            * ui_scale_for_screen(
+                root.winfo_screenwidth(),
+                root.winfo_screenheight(),
+                dpi_scale,
+            ),
+        )
+        root.geometry("220x100+0+0")
+        root.deiconify()
+        root.update()
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.root = root
+        app.settings = {"discord_enabled": False, "discord_webhook_url": ""}
+        app.discord_dialog = None
+        app.discord_status = "Discord posting is disabled."
+        app.save_discord_settings = Mock()
+        app.test_discord_webhook = Mock()
+
+        with patch(
+            "boss_timer_final.get_window_work_area",
+            return_value=(0, 0, 318, 220),
+        ):
+            app.open_discord_settings()
+            root.update_idletasks()
+            root.update()
+
+        dialog = app.discord_dialog
+        self.assertTrue(dialog.winfo_ismapped())
+        bounds = get_window_geometry(
+            get_root_window_handle(dialog.winfo_id())
+        ).physical_bounds
+        self.assertGreaterEqual(bounds[0], 0)
+        self.assertGreaterEqual(bounds[1], 0)
+        self.assertLessEqual(bounds[2], 318)
+        self.assertLessEqual(bounds[3], 220)
+
+        widgets = []
+
+        def collect(widget):
+            widgets.append(widget)
+            for child in widget.winfo_children():
+                collect(child)
+
+        collect(dialog)
+        entry = next(widget for widget in widgets if widget.winfo_class() == "TEntry")
+        enable = next(
+            widget for widget in widgets if widget.winfo_class() == "TCheckbutton"
+        )
+        buttons = {
+            widget.cget("text"): widget
+            for widget in widgets
+            if widget.winfo_class() == "TButton"
+        }
+        status_labels = [
+            widget
+            for widget in widgets
+            if widget.winfo_class() == "TLabel"
+            and widget.cget("textvariable")
+        ]
+        self.assertEqual(set(buttons), {"Save", "Test webhook"})
+        self.assertEqual(len(status_labels), 1)
+        essential_widgets = [entry, enable, status_labels[0], *buttons.values()]
+        for widget in essential_widgets:
+            label = (
+                widget.cget("text")
+                if widget.winfo_class() in ("TButton", "TCheckbutton", "TLabel")
+                else ""
+            )
+            self.assertTrue(
+                widget.winfo_ismapped(),
+                f"{widget.winfo_class()} {label!r} is not mapped",
+            )
+            self.assertGreater(widget.winfo_width(), 0)
+            self.assertGreater(widget.winfo_height(), 0)
+            self.assertGreaterEqual(widget.winfo_height(), widget.winfo_reqheight())
+            self.assertGreaterEqual(widget.winfo_rooty(), dialog.winfo_rooty())
+            self.assertLessEqual(
+                widget.winfo_rooty() + widget.winfo_height(),
+                dialog.winfo_rooty() + dialog.winfo_height(),
+            )
+
+        entered_url = "https://discord.com/api/webhooks/123/token"
+        entry.insert(0, entered_url)
+        buttons["Test webhook"].invoke()
+        app.test_discord_webhook.assert_called_once_with(entered_url)
+        enable.invoke()
+        buttons["Save"].invoke()
+        app.save_discord_settings.assert_called_once_with(
+            True,
+            entered_url,
+            dialog,
+        )
 
     def test_select_client_dialog_opens_without_error(self):
         import tkinter as tk
@@ -814,6 +991,7 @@ class AnnouncementDetectionTests(unittest.TestCase):
         app.settings = {"discord_enabled": True, "discord_webhook_url": "local"}
         app._queue_discord_notification = Mock()
 
+        app.log_woe_event("Guild B", "Bamboo Groove Hill", "Greenwood Lake")
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
         app.log_woe_event("Monk", "Holy Shadow", "Greenwood Lake")
         app.log_woe_event("  monk ", "Holy Shadow", "OCR location text")
@@ -821,16 +999,17 @@ class AnnouncementDetectionTests(unittest.TestCase):
         app.log_woe_event("Guardians", "Holy Shadow", "Greenwood Lake")
 
         app._queue_discord_notification.assert_called_once()
-        payload = app._queue_discord_notification.call_args.args[0]
-        self.assertEqual(
-            payload["content"],
-            "Castle ownership changed\n"
-            "Castle: Holy Shadow\n"
-            "New owner: Guardians\n"
-            "Previous owner: Monk",
-        )
-        self.assertNotIn("Greenwood", payload["content"])
-        self.assertNotIn("OCR", payload["content"])
+        payloads = app._queue_discord_notification.call_args.args[0]
+        content = "\n".join(payload["content"] for payload in payloads)
+        self.assertIn("Castle ownership changed: Holy Shadow | Monk -> Guardians", content)
+        self.assertIn("Current castle owners", content)
+        self.assertIn("Holy Shadow: Guardians", content)
+        self.assertIn("Bamboo Groove Hill: Guild B", content)
+        self.assertIn(f"{WOE_CASTLE_NAMES[0]}: Unknown", content)
+        positions = [content.index(f"{castle}: ") for castle in WOE_CASTLE_NAMES]
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("Greenwood", content)
+        self.assertNotIn("OCR", content)
 
 
 class CaptureFallbackTests(unittest.TestCase):

@@ -7,9 +7,10 @@ from unittest.mock import Mock, patch
 
 from discord_webhook import (
     DiscordWebhookWorker,
+    MAX_CONTENT_LENGTH,
     WebhookError,
-    build_boss_payload,
-    build_castle_change_payload,
+    build_boss_payloads,
+    build_castle_change_payloads,
     build_test_payload,
     post_webhook,
     validate_webhook_url,
@@ -37,39 +38,112 @@ class DiscordWebhookTests(unittest.TestCase):
                 validate_webhook_url(url)
 
     def test_boss_payload_contains_only_the_allowlisted_timer_summary(self):
-        payload = build_boss_payload(
+        payloads = build_boss_payloads(
             "Orc Hero",
             "pk",
             datetime(2026, 12, 28, 12, 30),
             115,
             datetime(2026, 12, 28, 14, 25),
+            [
+                {
+                    "order": "READY",
+                    "boss": "Orc Hero",
+                    "mode": "Normal",
+                    "respawn": "2026-12-28 10:00",
+                    "remaining": "READY",
+                    "ready": True,
+                },
+                {
+                    "order": "NEXT",
+                    "boss": "Orc Hero",
+                    "mode": "PK",
+                    "respawn": "2026-12-28 14:25",
+                    "remaining": "01:55",
+                    "ready": False,
+                },
+            ],
         )
 
+        self.assertEqual(len(payloads), 1)
+        payload = payloads[0]
         self.assertEqual(set(payload), {"content", "allowed_mentions"})
         self.assertEqual(payload["allowed_mentions"], {"parse": []})
-        self.assertIn("Boss detected: Orc Hero", payload["content"])
-        self.assertIn("Mode: PK", payload["content"])
-        self.assertIn("Detected: 2026-12-28 12:30:00 (local)", payload["content"])
-        self.assertIn("Respawn: 115 minutes", payload["content"])
-        self.assertIn("Estimated respawn: 2026-12-28 14:25:00 (local)", payload["content"])
+        self.assertIn("Boss kill: Orc Hero (PK)", payload["content"])
+        self.assertIn("2026-12-28 12:30:00 local", payload["content"])
+        self.assertIn("115m", payload["content"])
+        self.assertIn("ETA 2026-12-28 14:25:00", payload["content"])
+        self.assertIn("Current respawn queue", payload["content"])
+        self.assertIn("READY | Orc Hero (Normal)", payload["content"])
+        self.assertIn("NEXT | Orc Hero (PK)", payload["content"])
         self.assertNotIn("character", payload["content"].lower())
         self.assertNotIn("screenshot", payload["content"].lower())
         self.assertNotIn("raw OCR", payload["content"])
 
-    def test_castle_payload_contains_only_actual_change_fields(self):
-        payload = build_castle_change_payload(
+    def test_boss_snapshot_splits_sequential_messages_without_truncation(self):
+        entries = [
+            {
+                "order": f"#{index + 1}",
+                "boss": f"Boss {index:03d}",
+                "mode": "Normal",
+                "respawn": "2026-12-28 14:25",
+                "remaining": "01:55",
+                "ready": False,
+            }
+            for index in range(80)
+        ]
+        payloads = build_boss_payloads(
+            "Orc Hero",
+            "normal",
+            datetime(2026, 12, 28, 12, 30),
+            175,
+            datetime(2026, 12, 28, 15, 25),
+            entries,
+        )
+
+        self.assertGreater(len(payloads), 1)
+        self.assertIn("(1/", payloads[0]["content"])
+        self.assertIn(f"({len(payloads)}/{len(payloads)})", payloads[-1]["content"])
+        content = "\n".join(payload["content"] for payload in payloads)
+        for index in range(80):
+            self.assertIn(f"Boss {index:03d}", content)
+        self.assertTrue(
+            all(
+                len(payload["content"].encode("utf-16-le")) // 2
+                <= MAX_CONTENT_LENGTH
+                for payload in payloads
+            )
+        )
+
+    def test_oversized_snapshot_row_is_rejected_instead_of_truncated(self):
+        with self.assertRaisesRegex(WebhookError, "row exceeds the message limit"):
+            build_castle_change_payloads(
+                "Holy Shadow",
+                "Guardians",
+                "Monk",
+                [("Holy Shadow", "G" * 2100)],
+            )
+
+    def test_castle_payload_contains_full_owner_roster(self):
+        payloads = build_castle_change_payloads(
             "Holy Shadow",
             "Guardians",
             "Monk",
+            [
+                ("Holy Shadow", "Guardians"),
+                ("Bamboo Groove Hill", "Guild B"),
+                ("Scarlet Palace", "Unknown"),
+            ],
         )
+        payload = payloads[0]
 
         self.assertEqual(payload["allowed_mentions"], {"parse": []})
         self.assertEqual(
             payload["content"],
-            "Castle ownership changed\n"
-            "Castle: Holy Shadow\n"
-            "New owner: Guardians\n"
-            "Previous owner: Monk",
+            "Castle ownership changed: Holy Shadow | Monk -> Guardians\n"
+            "Current castle owners\n"
+            "Holy Shadow: Guardians\n"
+            "Bamboo Groove Hill: Guild B\n"
+            "Scarlet Palace: Unknown",
         )
         self.assertNotIn("Greenwood", payload["content"])
 
@@ -99,6 +173,19 @@ class DiscordWebhookTests(unittest.TestCase):
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(json.loads(request.data), build_test_payload())
         self.assertEqual(opener.open.call_args.kwargs["timeout"], 3)
+
+    def test_post_rejects_oversized_content_before_network(self):
+        with patch("discord_webhook.build_opener") as build_opener:
+            with self.assertRaisesRegex(WebhookError, "2000-character limit"):
+                post_webhook(
+                    WEBHOOK_URL,
+                    {
+                        "content": "x" * (MAX_CONTENT_LENGTH + 1),
+                        "allowed_mentions": {"parse": []},
+                    },
+                )
+
+        build_opener.assert_not_called()
 
     def test_redirect_is_refused_and_error_never_exposes_webhook_url(self):
         opener = Mock()
@@ -146,6 +233,65 @@ class DiscordWebhookTests(unittest.TestCase):
         post.assert_called_once()
         self.assertEqual(results, [("test", True, "Discord webhook sent.")])
         self.assertNotEqual(result_thread_ids[0], caller_thread_id)
+
+    def test_worker_posts_snapshot_parts_sequentially_and_reports_once(self):
+        results = []
+        completed = threading.Event()
+        payloads = (
+            {"content": "part 1", "allowed_mentions": {"parse": []}},
+            {"content": "part 2", "allowed_mentions": {"parse": []}},
+        )
+
+        with patch("discord_webhook.post_webhook") as post:
+            def on_result(kind, succeeded, message):
+                results.append((kind, succeeded, message))
+                completed.set()
+
+            worker = DiscordWebhookWorker(
+                on_result
+            )
+            worker.submit(WEBHOOK_URL, payloads, "boss")
+            self.assertTrue(completed.wait(2))
+            worker.close()
+
+        self.assertEqual(
+            [call.args[1] for call in post.call_args_list],
+            list(payloads),
+        )
+        self.assertEqual(
+            results,
+            [("boss", True, "Discord update sent in 2 messages.")],
+        )
+
+    def test_worker_reports_partial_snapshot_failure_without_retrying(self):
+        results = []
+        completed = threading.Event()
+        payloads = tuple(
+            {"content": f"part {index}", "allowed_mentions": {"parse": []}}
+            for index in range(1, 4)
+        )
+
+        def on_result(kind, succeeded, message):
+            results.append((kind, succeeded, message))
+            completed.set()
+
+        with patch(
+            "discord_webhook.post_webhook",
+            side_effect=[
+                None,
+                WebhookError("Discord webhook request failed or timed out."),
+            ],
+        ) as post:
+            worker = DiscordWebhookWorker(on_result)
+            worker.submit(WEBHOOK_URL, payloads, "castle")
+            self.assertTrue(completed.wait(2))
+            worker.close()
+
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0][0:2], ("castle", False))
+        self.assertIn("1 of 3 messages", results[0][2])
+        self.assertNotIn(WEBHOOK_URL, results[0][2])
 
 
 if __name__ == "__main__":

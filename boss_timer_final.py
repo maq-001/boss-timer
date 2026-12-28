@@ -36,8 +36,8 @@ import time
 from discord_webhook import (
     DiscordWebhookWorker,
     WebhookError,
-    build_boss_payload,
-    build_castle_change_payload,
+    build_boss_payloads,
+    build_castle_change_payloads,
     build_test_payload,
     validate_webhook_url,
 )
@@ -899,55 +899,110 @@ class BossRespawnTimer:
         dialog.resizable(False, False)
         dialog.protocol("WM_DELETE_WINDOW", self.close_discord_settings)
 
-        frame = ttk.Frame(dialog, padding=12)
-        frame.pack(fill=tk.BOTH, expand=True)
+        work_left, work_top, work_right, work_bottom = get_window_work_area(
+            self.root.winfo_id()
+        )
+        work_width = work_right - work_left
+        work_height = work_bottom - work_top
+        dpi_scale = dialog.winfo_fpixels("1i") / 96
+        width, height = fit_dialog_to_screen(
+            work_width,
+            work_height,
+            preferred=(420, 200),
+            minimum=(300, 144),
+            margin=40,
+            dpi_scale=dpi_scale,
+        )
+        x = work_left + (work_width - width) // 2
+        y = work_top + (work_height - height) // 2
+
+        import tkinter.font as tkfont
+
+        font_family = tkfont.nametofont("TkDefaultFont").actual("family")
+        font_size = 7 if width < 360 or height < 220 else 9
+        dialog_font = tkfont.Font(
+            root=dialog,
+            family=font_family,
+            size=font_size,
+        )
+        style = ttk.Style(dialog)
+        style.configure("DiscordSettings.TCheckbutton", font=dialog_font)
+        style.configure("DiscordSettings.TLabel", font=dialog_font)
+        style.configure("DiscordSettings.TEntry", font=dialog_font)
+        style.configure("DiscordSettings.TButton", font=dialog_font)
+        dialog._discord_settings_font = dialog_font
+        dialog._discord_settings_style = style
+
+        body = ttk.Frame(dialog, padding=(8, 4, 8, 0))
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        footer = ttk.Frame(dialog, padding=(8, 0, 8, 4))
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
         enabled_var = tk.BooleanVar(value=bool(self.settings.get("discord_enabled")))
         url_var = tk.StringVar(value=self.settings.get("discord_webhook_url", ""))
         ttk.Checkbutton(
-            frame,
+            body,
             text="Post boss and castle updates",
             variable=enabled_var,
-        ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 8))
-        ttk.Label(frame, text="Discord webhook URL:").grid(
-            row=1, column=0, columnspan=2, sticky=tk.W
-        )
-        ttk.Entry(frame, textvariable=url_var, show="*", width=48).grid(
-            row=2, column=0, columnspan=2, sticky=tk.EW, pady=(3, 8)
-        )
+            style="DiscordSettings.TCheckbutton",
+        ).pack(anchor=tk.W, pady=(0, 1))
         ttk.Label(
-            frame,
-            text=(
-                "The URL is saved locally in data/settings.json. Boss updates include "
-                "timer details; castle updates include only owner changes."
-            ),
-            wraplength=380,
-            justify=tk.LEFT,
-        ).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(0, 8))
+            body,
+            text="Discord webhook URL:",
+            style="DiscordSettings.TLabel",
+        ).pack(anchor=tk.W)
+        ttk.Entry(
+            body,
+            textvariable=url_var,
+            show="*",
+            width=32,
+            style="DiscordSettings.TEntry",
+        ).pack(
+            fill=tk.X, pady=(1, 0)
+        )
 
         self.discord_dialog_status = tk.StringVar(value=self.discord_status)
         ttk.Label(
-            frame,
+            footer,
             textvariable=self.discord_dialog_status,
-            wraplength=380,
+            wraplength=max(140, width - 24),
             justify=tk.LEFT,
-        ).grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(0, 8))
+            style="DiscordSettings.TLabel",
+        ).pack(side=tk.TOP, fill=tk.X, pady=(0, 2))
+        ttk.Separator(footer, orient=tk.HORIZONTAL).pack(
+            side=tk.TOP, fill=tk.X, pady=(0, 2)
+        )
+        buttons = ttk.Frame(footer)
+        buttons.pack(side=tk.TOP, fill=tk.X)
 
         ttk.Button(
-            frame,
+            buttons,
             text="Save",
             command=lambda: self.save_discord_settings(
                 enabled_var.get(),
                 url_var.get(),
                 dialog,
             ),
-        ).grid(row=5, column=0, sticky=tk.W)
+            style="DiscordSettings.TButton",
+        ).pack(side=tk.LEFT)
         ttk.Button(
-            frame,
+            buttons,
             text="Test webhook",
             command=lambda: self.test_discord_webhook(url_var.get()),
-        ).grid(row=5, column=1, sticky=tk.E)
-        frame.columnconfigure(0, weight=1)
-        frame.columnconfigure(1, weight=1)
+            style="DiscordSettings.TButton",
+        ).pack(side=tk.RIGHT)
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+        dialog.update_idletasks()
+        bounds = get_window_geometry(
+            get_root_window_handle(dialog.winfo_id())
+        ).physical_bounds
+        window_width = bounds[2] - bounds[0]
+        window_height = bounds[3] - bounds[1]
+        target_x = work_left + max(0, (work_width - window_width) // 2)
+        target_y = work_top + max(0, (work_height - window_height) // 2)
+        dialog.geometry(
+            f"{width}x{height}+{x + target_x - bounds[0]}+"
+            f"{y + target_y - bounds[1]}"
+        )
 
     def close_discord_settings(self):
         dialog = self.discord_dialog
@@ -1571,11 +1626,24 @@ class BossRespawnTimer:
             text=f"{castle} held by {guild} · Updated {now:%H:%M:%S}",
             foreground="green",
         )
-        if previous_owner is not None:
-            self._queue_discord_notification(
-                build_castle_change_payload(castle, guild, previous_owner),
-                "castle",
-            )
+        if (
+            previous_owner is not None
+            and getattr(self, "settings", {}).get("discord_enabled")
+        ):
+            try:
+                payloads = build_castle_change_payloads(
+                    castle,
+                    guild,
+                    previous_owner,
+                    [
+                        (castle_name, owners.get(castle_name))
+                        for castle_name in WOE_CASTLE_NAMES
+                    ],
+                )
+            except WebhookError as error:
+                self._discord_delivery_result("castle", False, str(error))
+            else:
+                self._queue_discord_notification(payloads, "castle")
     
     def log_boss_kill(self, boss_name, map_type):
         """Log a boss kill"""
@@ -1604,15 +1672,19 @@ class BossRespawnTimer:
                     record,
                     map_type,
                 )
-                self._queue_discord_notification(
-                    build_boss_payload(
+                try:
+                    payloads = build_boss_payloads(
                         boss_name,
                         map_type,
                         detected_at,
                         respawn_minutes,
                         respawn_at,
+                        build_respawn_queue(self.kill_log, self.bosses),
                     )
-                )
+                except WebhookError as error:
+                    self._discord_delivery_result("boss", False, str(error))
+                else:
+                    self._queue_discord_notification(payloads, "boss")
 
     def refresh_respawn_queue(self):
         """Render recorded timers in ready-first, earliest-respawn order."""

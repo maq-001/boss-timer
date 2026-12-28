@@ -14,6 +14,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 WEBHOOK_PATH = re.compile(r"^/api/webhooks/\d+/[A-Za-z0-9._-]+$")
 DEFAULT_TIMEOUT = 5
 MAX_PENDING_POSTS = 8
+MAX_CONTENT_LENGTH = 2000
 
 
 class WebhookError(Exception):
@@ -67,30 +68,111 @@ def _escape_discord_text(value):
     return re.sub(r"([\\*_~`|>])", r"\\\1", value)
 
 
-def build_boss_payload(
+def _discord_length(value):
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _snapshot_payloads(event_title, section_title, rows):
+    rows = list(rows)
+    if not rows:
+        rows = ["No recorded entries."]
+
+    def pack_rows(suffix_reserve=0):
+        header_length = _discord_length(event_title + "\n" + section_title)
+        max_body_length = MAX_CONTENT_LENGTH - header_length - suffix_reserve
+        if max_body_length < 2:
+            raise WebhookError("Discord update header exceeds the message limit.")
+
+        chunks = []
+        current = []
+        current_length = 1
+        for row in rows:
+            row_length = _discord_length(row)
+            if row_length + 1 > max_body_length:
+                raise WebhookError("A Discord update row exceeds the message limit.")
+            if current and current_length + row_length + 1 > max_body_length:
+                chunks.append(current)
+                current = []
+                current_length = 1
+            current.append(row)
+            current_length += row_length + 1
+        if current:
+            chunks.append(current)
+        return chunks
+
+    chunks = pack_rows()
+    if len(chunks) > 1:
+        chunks = pack_rows(_discord_length(" (999/999)"))
+
+    payloads = []
+    for index, chunk in enumerate(chunks, 1):
+        section = section_title
+        if len(chunks) > 1:
+            section = f"{section_title} ({index}/{len(chunks)})"
+        content = f"{event_title}\n{section}\n" + "\n".join(chunk)
+        if _discord_length(content) > MAX_CONTENT_LENGTH:
+            raise WebhookError("Discord update exceeds the message limit.")
+        payloads.append({
+            "content": content,
+            "allowed_mentions": {"parse": []},
+        })
+    return tuple(payloads)
+
+
+def build_boss_payloads(
     boss_name,
     map_type,
     detected_at,
     respawn_minutes,
     respawn_at,
+    respawn_queue,
 ):
-    """Build a message from the explicitly allowed boss timer fields."""
+    """Build event details and the current recorded respawn queue snapshot."""
     if not isinstance(boss_name, str) or not boss_name.strip():
         raise WebhookError("Boss name is invalid.")
     if map_type not in ("normal", "pk"):
         raise WebhookError("Boss map type is invalid.")
     if not isinstance(respawn_minutes, int) or respawn_minutes <= 0:
         raise WebhookError("Boss respawn duration is invalid.")
+    if not isinstance(respawn_queue, (list, tuple)):
+        raise WebhookError("Boss respawn queue is invalid.")
 
     mode = "Normal" if map_type == "normal" else "PK"
-    content = (
-        f"Boss detected: {_escape_discord_text(boss_name.strip())}\n"
-        f"Mode: {mode}\n"
-        f"Detected: {_format_local_time(detected_at)} (local)\n"
-        f"Respawn: {respawn_minutes} minutes\n"
-        f"Estimated respawn: {_format_local_time(respawn_at)} (local)"
+    event_title = (
+        f"Boss kill: {_escape_discord_text(boss_name.strip())} ({mode}) | "
+        f"{_format_local_time(detected_at)} local | {respawn_minutes}m | "
+        f"ETA {_format_local_time(respawn_at)}"
     )
-    return {"content": content, "allowed_mentions": {"parse": []}}
+    rows = []
+    for entry in respawn_queue:
+        if not isinstance(entry, dict):
+            raise WebhookError("Boss respawn queue is invalid.")
+        row_boss = entry.get("boss")
+        row_mode = entry.get("mode")
+        order = entry.get("order")
+        respawn = entry.get("respawn")
+        remaining = entry.get("remaining")
+        if (
+            not isinstance(row_boss, str)
+            or not row_boss.strip()
+            or row_mode not in ("Normal", "PK")
+            or not isinstance(order, str)
+            or not isinstance(respawn, str)
+            or not isinstance(remaining, str)
+        ):
+            raise WebhookError("Boss respawn queue is invalid.")
+        line = (
+            f"{order} | {_escape_discord_text(row_boss)} ({row_mode}) | "
+            f"respawn {respawn}"
+        )
+        if order != "READY":
+            line += f" | {remaining} remaining"
+        rows.append(line)
+    return _snapshot_payloads(
+        event_title,
+        "Current respawn queue",
+        rows,
+    )
 
 
 def build_test_payload():
@@ -100,22 +182,42 @@ def build_test_payload():
     }
 
 
-def build_castle_change_payload(castle, new_owner, previous_owner):
-    """Build a message from an observed owner transition only."""
+def build_castle_change_payloads(castle, new_owner, previous_owner, owners):
+    """Build an owner transition message and the current castle roster."""
     if not isinstance(castle, str) or not castle.strip():
         raise WebhookError("Castle name is invalid.")
     if not isinstance(new_owner, str) or not new_owner.strip():
         raise WebhookError("Castle owner is invalid.")
     if not isinstance(previous_owner, str) or not previous_owner.strip():
         raise WebhookError("Previous castle owner is invalid.")
+    if not isinstance(owners, (list, tuple)):
+        raise WebhookError("Castle roster is invalid.")
 
-    content = (
-        "Castle ownership changed\n"
-        f"Castle: {_escape_discord_text(castle.strip())}\n"
-        f"New owner: {_escape_discord_text(new_owner.strip())}\n"
-        f"Previous owner: {_escape_discord_text(previous_owner.strip())}"
+    event_title = (
+        f"Castle ownership changed: {_escape_discord_text(castle.strip())} | "
+        f"{_escape_discord_text(previous_owner.strip())} -> "
+        f"{_escape_discord_text(new_owner.strip())}"
     )
-    return {"content": content, "allowed_mentions": {"parse": []}}
+    rows = []
+    for entry in owners:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            raise WebhookError("Castle roster is invalid.")
+        castle_name, owner = entry
+        if not isinstance(castle_name, str) or not castle_name.strip():
+            raise WebhookError("Castle roster is invalid.")
+        if owner is None or (isinstance(owner, str) and not owner.strip()):
+            owner = "Unknown"
+        if not isinstance(owner, str):
+            raise WebhookError("Castle roster is invalid.")
+        rows.append(
+            f"{_escape_discord_text(castle_name.strip())}: "
+            f"{_escape_discord_text(owner.strip())}"
+        )
+    return _snapshot_payloads(
+        event_title,
+        "Current castle owners",
+        rows,
+    )
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -126,6 +228,12 @@ class _NoRedirectHandler(HTTPRedirectHandler):
 def post_webhook(url, payload, timeout=DEFAULT_TIMEOUT):
     """Post one JSON payload; never follow redirects or expose URL details."""
     validate_webhook_url(url)
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("content"), str)
+        or _discord_length(payload["content"]) > MAX_CONTENT_LENGTH
+    ):
+        raise WebhookError("Discord webhook message exceeds the 2000-character limit.")
     request = Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -166,6 +274,21 @@ class DiscordWebhookWorker:
 
     def submit(self, url, payload, kind="event"):
         validate_webhook_url(url)
+        if isinstance(payload, dict):
+            payloads = (payload,)
+        elif isinstance(payload, (list, tuple)) and payload:
+            payloads = tuple(payload)
+        else:
+            raise WebhookError("Discord webhook message is invalid.")
+        for item in payloads:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("content"), str)
+                or _discord_length(item["content"]) > MAX_CONTENT_LENGTH
+            ):
+                raise WebhookError(
+                    "Discord webhook message exceeds the 2000-character limit."
+                )
         with self._submit_lock:
             if self._stopping.is_set():
                 raise WebhookError("Discord webhook sender is shutting down.")
@@ -177,7 +300,7 @@ class DiscordWebhookWorker:
                 )
                 self._thread.start()
             try:
-                self._queue.put_nowait((url, payload, kind))
+                self._queue.put_nowait((url, payloads, kind))
             except queue.Full:
                 raise WebhookError(
                     "Discord webhook queue is full; try again later."
@@ -196,10 +319,26 @@ class DiscordWebhookWorker:
             if item is None:
                 return
 
-            url, payload, kind = item
-            try:
-                post_webhook(url, payload, timeout=self._timeout)
-            except WebhookError as error:
-                self._on_result(kind, False, str(error))
+            url, payloads, kind = item
+            sent_count = 0
+            for payload in payloads:
+                try:
+                    post_webhook(url, payload, timeout=self._timeout)
+                except WebhookError as error:
+                    if len(payloads) == 1:
+                        message = str(error)
+                    else:
+                        message = (
+                            f"Discord update stopped after {sent_count} of "
+                            f"{len(payloads)} messages: {error}"
+                        )
+                    self._on_result(kind, False, message)
+                    break
+                sent_count += 1
             else:
-                self._on_result(kind, True, "Discord webhook sent.")
+                message = (
+                    "Discord webhook sent."
+                    if len(payloads) == 1
+                    else f"Discord update sent in {len(payloads)} messages."
+                )
+                self._on_result(kind, True, message)
