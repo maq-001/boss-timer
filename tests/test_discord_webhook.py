@@ -1,3 +1,4 @@
+import io
 import json
 import threading
 import unittest
@@ -202,6 +203,30 @@ class DiscordWebhookTests(unittest.TestCase):
 
         self.assertNotIn(WEBHOOK_URL, str(raised.exception))
         self.assertNotIn("test-placeholder-token", str(raised.exception))
+
+    def test_http_error_shows_only_numeric_server_code(self):
+        opener = Mock()
+        opener.open.side_effect = HTTPError(
+            WEBHOOK_URL,
+            403,
+            "Forbidden",
+            {"Content-Type": "application/json"},
+            io.BytesIO(json.dumps({
+                "code": 50013,
+                "message": f"Denied for {WEBHOOK_URL}",
+            }).encode("utf-8")),
+        )
+        with patch("discord_webhook.build_opener", return_value=opener):
+            with self.assertRaisesRegex(
+                WebhookError,
+                "returned HTTP 403 \\(response code 50013\\)",
+            ) as raised:
+                post_webhook(WEBHOOK_URL, build_test_payload())
+
+        message = str(raised.exception)
+        self.assertNotIn(WEBHOOK_URL, message)
+        self.assertNotIn("test-placeholder-token", message)
+        self.assertNotIn("Denied for", message)
 
     def test_timeout_is_reported_without_url_or_token(self):
         opener = Mock()

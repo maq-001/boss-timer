@@ -225,6 +225,17 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
+def _server_error_code(error):
+    try:
+        response = json.loads(error.read(8192))
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return None
+    if not isinstance(response, dict):
+        return None
+    code = response.get("code")
+    return code if isinstance(code, int) and not isinstance(code, bool) else None
+
+
 def post_webhook(url, payload, timeout=DEFAULT_TIMEOUT):
     """Post one JSON payload; never follow redirects or expose URL details."""
     validate_webhook_url(url)
@@ -252,8 +263,14 @@ def post_webhook(url, payload, timeout=DEFAULT_TIMEOUT):
     except HTTPError as error:
         if 300 <= error.code < 400:
             raise WebhookError("Discord webhook redirect was refused.") from None
+        response_code = _server_error_code(error)
+        detail = (
+            f" (response code {response_code})"
+            if response_code is not None
+            else ""
+        )
         raise WebhookError(
-            f"Discord webhook returned HTTP {error.code}."
+            f"Discord webhook returned HTTP {error.code}{detail}."
         ) from None
     except (URLError, TimeoutError, OSError, http.client.HTTPException):
         raise WebhookError(
