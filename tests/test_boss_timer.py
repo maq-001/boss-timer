@@ -867,7 +867,12 @@ class ResponsiveUiTests(unittest.TestCase):
 
     def test_discord_settings_preserve_existing_local_preferences(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
-        app.settings = {"always_on_top": True, "other_setting": "keep"}
+        app.settings = {
+            "always_on_top": True,
+            "other_setting": "keep",
+            "discord_enabled": True,
+            "discord_webhook_url": "legacy-url",
+        }
         app._set_discord_status = Mock()
         boss_url = "https://discord.com/api/webhooks/123456/boss-token"
         castle_url = "https://discord.com/api/webhooks/654321/castle-token"
@@ -882,6 +887,8 @@ class ResponsiveUiTests(unittest.TestCase):
         self.assertEqual(saved["boss_discord_webhook_url"], boss_url)
         self.assertFalse(saved["castle_discord_enabled"])
         self.assertEqual(saved["castle_discord_webhook_url"], castle_url)
+        self.assertNotIn("discord_enabled", saved)
+        self.assertNotIn("discord_webhook_url", saved)
         app._set_discord_status.assert_called_once_with(
             "Auto posts on: Boss."
         )
@@ -1010,6 +1017,125 @@ class ResponsiveUiTests(unittest.TestCase):
         self.assertFalse(succeeded)
         self.assertIn("webhook URL", message)
 
+
+    def test_load_migrates_alpha6_webhook_settings_to_both_channels(self):
+        legacy = {
+            "discord_enabled": True,
+            "discord_webhook_url": (
+                "https://discord.com/api/webhooks/123/legacy-token"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "settings.json")
+            for existing_channel_settings in (
+                {},
+                {
+                    "boss_discord_enabled": False,
+                    "boss_discord_webhook_url": "",
+                    "castle_discord_enabled": False,
+                    "castle_discord_webhook_url": "",
+                },
+            ):
+                with self.subTest(
+                    existing_channel_settings=existing_channel_settings
+                ):
+                    with open(path, "w", encoding="utf-8") as settings_file:
+                        json.dump(
+                            {**legacy, **existing_channel_settings},
+                            settings_file,
+                        )
+
+                    migrated = load_settings(path)
+
+                    self.assertTrue(migrated["boss_discord_enabled"])
+                    self.assertEqual(
+                        migrated["boss_discord_webhook_url"],
+                        legacy["discord_webhook_url"],
+                    )
+                    self.assertTrue(migrated["castle_discord_enabled"])
+                    self.assertEqual(
+                        migrated["castle_discord_webhook_url"],
+                        legacy["discord_webhook_url"],
+                    )
+
+    def test_alpha6_webhook_settings_keep_both_event_routes(self):
+        url = "https://discord.com/api/webhooks/123/legacy-token"
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "settings.json")
+            with open(path, "w", encoding="utf-8") as settings_file:
+                json.dump(
+                    {
+                        "discord_enabled": True,
+                        "discord_webhook_url": url,
+                    },
+                    settings_file,
+                )
+            app = BossRespawnTimer.__new__(BossRespawnTimer)
+            app.settings = load_settings(path)
+
+        app._submit_discord = Mock()
+        payload = {"content": "event"}
+        app._queue_discord_notification(payload, "boss")
+        app._queue_discord_notification(payload, "castle")
+
+        self.assertEqual(
+            app._submit_discord.call_args_list,
+            [
+                call(url, payload, "boss"),
+                call(url, payload, "castle"),
+            ],
+        )
+
+    def test_load_preserves_explicit_split_webhook_settings(self):
+        settings = {
+            "discord_enabled": True,
+            "discord_webhook_url": (
+                "https://discord.com/api/webhooks/123/legacy-token"
+            ),
+            "boss_discord_enabled": False,
+            "boss_discord_webhook_url": "",
+            "castle_discord_enabled": True,
+            "castle_discord_webhook_url": (
+                "https://discord.com/api/webhooks/456/castle-token"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "settings.json")
+            with open(path, "w", encoding="utf-8") as settings_file:
+                json.dump(settings, settings_file)
+
+            migrated = load_settings(path)
+
+        self.assertFalse(migrated["boss_discord_enabled"])
+        self.assertEqual(migrated["boss_discord_webhook_url"], "")
+        self.assertTrue(migrated["castle_discord_enabled"])
+        self.assertEqual(
+            migrated["castle_discord_webhook_url"],
+            settings["castle_discord_webhook_url"],
+        )
+
+        partial_settings = {
+            "discord_enabled": True,
+            "discord_webhook_url": (
+                "https://discord.com/api/webhooks/123/legacy-token"
+            ),
+            "boss_discord_enabled": False,
+            "boss_discord_webhook_url": "",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "settings.json")
+            with open(path, "w", encoding="utf-8") as settings_file:
+                json.dump(partial_settings, settings_file)
+
+            migrated = load_settings(path)
+
+        self.assertFalse(migrated["boss_discord_enabled"])
+        self.assertEqual(migrated["boss_discord_webhook_url"], "")
+        self.assertTrue(migrated["castle_discord_enabled"])
+        self.assertEqual(
+            migrated["castle_discord_webhook_url"],
+            partial_settings["discord_webhook_url"],
+        )
 
 class AnnouncementDetectionTests(unittest.TestCase):
     def setUp(self):

@@ -1,9 +1,10 @@
 import io
 import json
+import socket
 import threading
 import unittest
 from datetime import datetime
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
 from discord_webhook import (
@@ -305,15 +306,63 @@ class DiscordWebhookTests(unittest.TestCase):
         self.assertNotIn(token, message)
         self.assertNotIn("raw body", message)
 
-    def test_timeout_is_reported_without_url_or_token(self):
+    def test_timeout_reports_only_exception_type_without_url_or_token(self):
+        token = "test-placeholder-token"
         opener = Mock()
-        opener.open.side_effect = TimeoutError("request timed out")
+        opener.open.side_effect = TimeoutError(
+            f"request timed out for {WEBHOOK_URL}; token={token}"
+        )
         with patch("discord_webhook.build_opener", return_value=opener):
-            with self.assertRaisesRegex(WebhookError, "failed or timed out") as raised:
+            with self.assertRaises(WebhookError) as raised:
                 post_webhook(WEBHOOK_URL, build_test_payload())
 
-        self.assertNotIn(WEBHOOK_URL, str(raised.exception))
-        self.assertNotIn("test-placeholder-token", str(raised.exception))
+        message = str(raised.exception)
+        self.assertEqual(
+            message,
+            "Discord webhook request failed or timed out (TimeoutError).",
+        )
+        self.assertNotIn(WEBHOOK_URL, message)
+        self.assertNotIn(token, message)
+        self.assertNotIn("request timed out", message)
+
+    def test_url_error_reports_only_exception_type_without_details(self):
+        token = "test-placeholder-token"
+        reason = socket.gaierror(
+            -2,
+            f"temporary resolution detail for {WEBHOOK_URL}; token={token}",
+        )
+        opener = Mock()
+        opener.open.side_effect = URLError(reason)
+        with patch("discord_webhook.build_opener", return_value=opener):
+            with self.assertRaises(WebhookError) as raised:
+                post_webhook(WEBHOOK_URL, build_test_payload())
+
+        message = str(raised.exception)
+        self.assertEqual(
+            message,
+            "Discord webhook request failed or timed out (URLError (gaierror)).",
+        )
+        self.assertNotIn(WEBHOOK_URL, message)
+        self.assertNotIn(token, message)
+        self.assertNotIn("temporary resolution detail", message)
+
+    def test_url_error_with_text_reason_does_not_expose_details(self):
+        token = "test-placeholder-token"
+        reason = f"failed to reach {WEBHOOK_URL}; token={token}"
+        opener = Mock()
+        opener.open.side_effect = URLError(reason)
+        with patch("discord_webhook.build_opener", return_value=opener):
+            with self.assertRaises(WebhookError) as raised:
+                post_webhook(WEBHOOK_URL, build_test_payload())
+
+        message = str(raised.exception)
+        self.assertEqual(
+            message,
+            "Discord webhook request failed or timed out (URLError).",
+        )
+        self.assertNotIn(WEBHOOK_URL, message)
+        self.assertNotIn(token, message)
+        self.assertNotIn(reason, message)
 
     def test_worker_posts_off_caller_thread_and_reports_result(self):
         completed = threading.Event()

@@ -361,9 +361,18 @@ def post_webhook(url, payload, timeout=DEFAULT_TIMEOUT):
         raise WebhookError(
             f"Discord webhook returned HTTP {error.code}{detail}."
         ) from None
-    except (URLError, TimeoutError, OSError, http.client.HTTPException):
+    except (
+        URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as error:
+        diagnostic = type(error).__name__
+        if isinstance(error, URLError) and isinstance(error.reason, BaseException):
+            diagnostic += f" ({type(error.reason).__name__})"
         raise WebhookError(
-            "Discord webhook request failed or timed out."
+            "Discord webhook request failed or timed out "
+            f"({diagnostic})."
         ) from None
 
 

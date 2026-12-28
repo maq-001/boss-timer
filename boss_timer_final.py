@@ -65,11 +65,45 @@ DISCORD_CHANNEL_SETTINGS = {
 }
 
 
+def migrate_discord_settings(settings):
+    migrated = dict(settings)
+    if not any(
+        key in migrated for key in ("discord_enabled", "discord_webhook_url")
+    ):
+        return migrated
+
+    legacy_enabled = bool(migrated.get("discord_enabled"))
+    legacy_url = migrated.get("discord_webhook_url", "")
+    if not isinstance(legacy_url, str):
+        legacy_url = ""
+    channel_keys = tuple(
+        key
+        for enabled_key, url_key, _ in DISCORD_CHANNEL_SETTINGS.values()
+        for key in (enabled_key, url_key)
+    )
+    has_channel_keys = any(key in migrated for key in channel_keys)
+    has_channel_values = any(
+        migrated.get(enabled_key) or migrated.get(url_key)
+        for enabled_key, url_key, _ in DISCORD_CHANNEL_SETTINGS.values()
+    )
+    migrate_defaults = not has_channel_keys or (
+        all(key in migrated for key in channel_keys) and not has_channel_values
+    )
+    for enabled_key, url_key, _ in DISCORD_CHANNEL_SETTINGS.values():
+        if migrate_defaults:
+            migrated[enabled_key] = legacy_enabled
+            migrated[url_key] = legacy_url
+        else:
+            migrated.setdefault(enabled_key, legacy_enabled)
+            migrated.setdefault(url_key, legacy_url)
+    return migrated
+
+
 def load_settings(path=None):
     try:
         with open(path or SETTINGS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        return migrate_discord_settings(data) if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -1105,6 +1139,8 @@ class BossRespawnTimer:
             validated_values[channel] = (bool(enabled), url)
 
         updated_settings = dict(self.settings)
+        updated_settings.pop("discord_enabled", None)
+        updated_settings.pop("discord_webhook_url", None)
         enabled_labels = []
         for channel, (enabled_key, url_key, label) in (
             DISCORD_CHANNEL_SETTINGS.items()
