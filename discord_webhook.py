@@ -67,12 +67,12 @@ def validate_webhook_url(url):
     return url
 
 
-def _format_local_time(value):
+def _format_discord_timestamp(value, style):
     if not isinstance(value, datetime):
         raise WebhookError("Boss event time is invalid.")
     if value.tzinfo is not None:
         value = value.astimezone()
-    return value.strftime("%Y-%m-%d %H:%M:%S")
+    return f"<t:{int(value.timestamp())}:{style}>"
 
 
 def _escape_discord_text(value):
@@ -131,6 +131,38 @@ def _snapshot_payloads(event_title, section_title, rows):
     return tuple(payloads)
 
 
+def _format_boss_respawn_rows(respawn_queue):
+    if not isinstance(respawn_queue, (list, tuple)):
+        raise WebhookError("Boss respawn queue is invalid.")
+
+    rows = []
+    for entry in respawn_queue:
+        if not isinstance(entry, dict):
+            raise WebhookError("Boss respawn queue is invalid.")
+        row_boss = entry.get("boss")
+        row_mode = entry.get("mode")
+        order = entry.get("order")
+        timestamp = entry.get("respawn_timestamp")
+        ready = entry.get("ready")
+        if (
+            not isinstance(row_boss, str)
+            or not row_boss.strip()
+            or row_mode not in ("Normal", "PK")
+            or not isinstance(order, str)
+            or not isinstance(timestamp, int)
+            or isinstance(timestamp, bool)
+            or not isinstance(ready, bool)
+        ):
+            raise WebhookError("Boss respawn queue is invalid.")
+        time_tags = f"<t:{timestamp}:F> (<t:{timestamp}:R>)"
+        detail = "ready since" if ready else "respawns"
+        rows.append(
+            f"{order} | {_escape_discord_text(row_boss)} ({row_mode}) | "
+            f"{detail} {time_tags}"
+        )
+    return rows
+
+
 def build_boss_payloads(
     boss_name,
     map_type,
@@ -152,38 +184,24 @@ def build_boss_payloads(
     mode = "Normal" if map_type == "normal" else "PK"
     event_title = (
         f"Boss kill: {_escape_discord_text(boss_name.strip())} ({mode}) | "
-        f"{_format_local_time(detected_at)} local | {respawn_minutes}m | "
-        f"ETA {_format_local_time(respawn_at)}"
+        f"killed {_format_discord_timestamp(detected_at, 'F')} | "
+        f"{respawn_minutes}m | ETA {_format_discord_timestamp(respawn_at, 'F')} "
+        f"({_format_discord_timestamp(respawn_at, 'R')})"
     )
-    rows = []
-    for entry in respawn_queue:
-        if not isinstance(entry, dict):
-            raise WebhookError("Boss respawn queue is invalid.")
-        row_boss = entry.get("boss")
-        row_mode = entry.get("mode")
-        order = entry.get("order")
-        respawn = entry.get("respawn")
-        remaining = entry.get("remaining")
-        if (
-            not isinstance(row_boss, str)
-            or not row_boss.strip()
-            or row_mode not in ("Normal", "PK")
-            or not isinstance(order, str)
-            or not isinstance(respawn, str)
-            or not isinstance(remaining, str)
-        ):
-            raise WebhookError("Boss respawn queue is invalid.")
-        line = (
-            f"{order} | {_escape_discord_text(row_boss)} ({row_mode}) | "
-            f"respawn {respawn}"
-        )
-        if order != "READY":
-            line += f" | {remaining} remaining"
-        rows.append(line)
+    rows = _format_boss_respawn_rows(respawn_queue)
     return _snapshot_payloads(
         event_title,
         "Current respawn queue",
         rows,
+    )
+
+
+def build_boss_snapshot_payloads(respawn_queue):
+    """Build the current respawn queue without inventing a kill event."""
+    return _snapshot_payloads(
+        "Latest boss timer snapshot",
+        "Current recorded respawn queue",
+        _format_boss_respawn_rows(respawn_queue),
     )
 
 
@@ -194,22 +212,9 @@ def build_test_payload():
     }
 
 
-def build_castle_change_payloads(castle, new_owner, previous_owner, owners):
-    """Build an owner transition message and the current castle roster."""
-    if not isinstance(castle, str) or not castle.strip():
-        raise WebhookError("Castle name is invalid.")
-    if not isinstance(new_owner, str) or not new_owner.strip():
-        raise WebhookError("Castle owner is invalid.")
-    if not isinstance(previous_owner, str) or not previous_owner.strip():
-        raise WebhookError("Previous castle owner is invalid.")
+def _format_castle_roster_rows(owners):
     if not isinstance(owners, (list, tuple)):
         raise WebhookError("Castle roster is invalid.")
-
-    event_title = (
-        f"Castle ownership changed: {_escape_discord_text(castle.strip())} | "
-        f"{_escape_discord_text(previous_owner.strip())} -> "
-        f"{_escape_discord_text(new_owner.strip())}"
-    )
     rows = []
     for entry in owners:
         if not isinstance(entry, (list, tuple)) or len(entry) != 2:
@@ -225,10 +230,35 @@ def build_castle_change_payloads(castle, new_owner, previous_owner, owners):
             f"{_escape_discord_text(castle_name.strip())}: "
             f"{_escape_discord_text(owner.strip())}"
         )
+    return rows
+
+
+def build_castle_change_payloads(castle, new_owner, previous_owner, owners):
+    """Build an owner transition message and the current castle roster."""
+    if not isinstance(castle, str) or not castle.strip():
+        raise WebhookError("Castle name is invalid.")
+    if not isinstance(new_owner, str) or not new_owner.strip():
+        raise WebhookError("Castle owner is invalid.")
+    if not isinstance(previous_owner, str) or not previous_owner.strip():
+        raise WebhookError("Previous castle owner is invalid.")
+    event_title = (
+        f"Castle ownership changed: {_escape_discord_text(castle.strip())} | "
+        f"{_escape_discord_text(previous_owner.strip())} -> "
+        f"{_escape_discord_text(new_owner.strip())}"
+    )
     return _snapshot_payloads(
         event_title,
         "Current castle owners",
-        rows,
+        _format_castle_roster_rows(owners),
+    )
+
+
+def build_castle_snapshot_payloads(owners):
+    """Build a roster snapshot without inventing an ownership change."""
+    return _snapshot_payloads(
+        "Latest observed castle-owner snapshot",
+        "Current castle owners",
+        _format_castle_roster_rows(owners),
     )
 
 

@@ -37,7 +37,9 @@ from discord_webhook import (
     DiscordWebhookWorker,
     WebhookError,
     build_boss_payloads,
+    build_boss_snapshot_payloads,
     build_castle_change_payloads,
+    build_castle_snapshot_payloads,
     build_test_payload,
     validate_webhook_url,
 )
@@ -49,6 +51,18 @@ BOSS_LIST_FILE = os.path.join(DATA_DIR, "bosses.json")
 KILL_LOG_FILE = os.path.join(DATA_DIR, "kill_log.json")
 
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
+DISCORD_CHANNEL_SETTINGS = {
+    "boss": (
+        "boss_discord_enabled",
+        "boss_discord_webhook_url",
+        "Boss",
+    ),
+    "castle": (
+        "castle_discord_enabled",
+        "castle_discord_webhook_url",
+        "Castle",
+    ),
+}
 
 
 def load_settings(path=None):
@@ -263,6 +277,7 @@ def build_respawn_queue(kill_log, bosses, now=None):
                 "map_type": map_type,
                 "mode": "PK" if map_type == "pk" else "Normal",
                 "respawn": respawn_text,
+                "respawn_timestamp": int(respawn_time.timestamp()),
                 "remaining": remaining_text,
                 "ready": remaining_seconds <= 0,
                 "remaining_seconds": remaining_seconds,
@@ -524,26 +539,37 @@ class BossRespawnTimer:
         self.discord_worker_lock = threading.Lock()
         self.discord_dialog = None
         self.discord_dialog_status = None
-        discord_enabled = bool(self.settings.get("discord_enabled"))
-        discord_url = self.settings.get("discord_webhook_url", "")
-        discord_url_configured = bool(discord_url)
-        if not discord_enabled:
-            self.discord_status = "Discord posting is disabled."
-            self.discord_status_color = "#666666"
-        elif not discord_url_configured:
+        enabled_channels = []
+        misconfigured_channels = []
+        for channel, (enabled_key, url_key, label) in (
+            DISCORD_CHANNEL_SETTINGS.items()
+        ):
+            if not self.settings.get(enabled_key):
+                continue
+            url = self.settings.get(url_key, "")
+            if not url:
+                misconfigured_channels.append(label)
+                continue
+            try:
+                validate_webhook_url(url)
+            except WebhookError:
+                misconfigured_channels.append(label)
+            else:
+                enabled_channels.append(label)
+        if misconfigured_channels:
+            labels = ", ".join(misconfigured_channels)
             self.discord_status = (
-                "Discord is enabled, but no webhook URL is configured."
+                f"Automatic Discord setup needs attention: {labels} webhook."
             )
             self.discord_status_color = "red"
+        elif enabled_channels:
+            self.discord_status = (
+                f"Automatic Discord posts enabled: {', '.join(enabled_channels)}."
+            )
+            self.discord_status_color = "green"
         else:
-            try:
-                validate_webhook_url(discord_url)
-            except WebhookError:
-                self.discord_status = "Discord webhook URL is invalid; open settings."
-                self.discord_status_color = "red"
-            else:
-                self.discord_status = "Discord posting is enabled."
-                self.discord_status_color = "green"
+            self.discord_status = "Automatic posts off."
+            self.discord_status_color = "#666666"
         self.discord_status_var = tk.StringVar(value=self.discord_status)
         self.discord_status_label = None
         self._closing = False
@@ -751,12 +777,20 @@ class BossRespawnTimer:
         table_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=3)
         scroll = ttk.Scrollbar(table_frame)
         scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        queue_header = ttk.Frame(table_frame)
+        queue_header.pack(side=tk.TOP, fill=tk.X, pady=(0, 2))
         self.queue_status = ttk.Label(
-            table_frame,
+            queue_header,
             text="No recorded respawns",
             font=("Arial", 8),
         )
-        self.queue_status.pack(side=tk.TOP, anchor=tk.W, padx=4, pady=(0, 2))
+        self.queue_status.pack(side=tk.LEFT, anchor=tk.W, padx=4)
+        self.send_boss_info_button = ttk.Button(
+            queue_header,
+            text="Send latest to Discord",
+            command=self.send_latest_boss_info,
+        )
+        self.send_boss_info_button.pack(side=tk.RIGHT, padx=3)
         self.tree = ttk.Treeview(
             table_frame,
             columns=("Order", "Boss", "Mode", "Respawn", "Remaining"),
@@ -782,12 +816,20 @@ class BossRespawnTimer:
 
         woe_frame = ttk.Frame(self.woe_tab, padding=6)
         woe_frame.pack(fill=tk.BOTH, expand=True)
+        woe_header = ttk.Frame(woe_frame)
+        woe_header.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(
-            woe_frame,
+            woe_header,
             text="WOE CASTLES - 10 OPEN",
             font=("Segoe UI", 12, "bold"),
             foreground="#b28a37",
-        ).pack(anchor=tk.W, pady=(0, 4))
+        ).pack(side=tk.LEFT, anchor=tk.W)
+        self.send_castle_info_button = ttk.Button(
+            woe_header,
+            text="Send latest to Discord",
+            command=self.send_latest_castle_info,
+        )
+        self.send_castle_info_button.pack(side=tk.RIGHT, padx=3)
         self.woe_status = ttk.Label(
             woe_frame,
             text="Waiting for a WoE capture announcement",
@@ -919,8 +961,8 @@ class BossRespawnTimer:
         width, height = fit_dialog_to_screen(
             work_width,
             work_height,
-            preferred=(420, 200),
-            minimum=(300, 144),
+            preferred=(440, 245),
+            minimum=(300, 184),
             margin=40,
             dpi_scale=dpi_scale,
         )
@@ -946,61 +988,65 @@ class BossRespawnTimer:
 
         body = ttk.Frame(dialog, padding=(8, 4, 8, 0))
         body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-        footer = ttk.Frame(dialog, padding=(8, 0, 8, 4))
+        footer = ttk.Frame(dialog, padding=(8, 0, 8, 2))
         footer.pack(side=tk.BOTTOM, fill=tk.X)
-        enabled_var = tk.BooleanVar(value=bool(self.settings.get("discord_enabled")))
-        url_var = tk.StringVar(value=self.settings.get("discord_webhook_url", ""))
-        ttk.Checkbutton(
-            body,
-            text="Post boss and castle updates",
-            variable=enabled_var,
-            style="DiscordSettings.TCheckbutton",
-        ).pack(anchor=tk.W, pady=(0, 1))
-        ttk.Label(
-            body,
-            text="Discord webhook URL:",
-            style="DiscordSettings.TLabel",
-        ).pack(anchor=tk.W)
-        ttk.Entry(
-            body,
-            textvariable=url_var,
-            show="*",
-            width=32,
-            style="DiscordSettings.TEntry",
-        ).pack(
-            fill=tk.X, pady=(1, 0)
-        )
+        endpoint_vars = {}
+        for channel, (enabled_key, url_key, label) in (
+            DISCORD_CHANNEL_SETTINGS.items()
+        ):
+            controls = ttk.Frame(body)
+            controls.pack(fill=tk.X, pady=(0, 2))
+
+            enabled_var = tk.BooleanVar(
+                value=bool(self.settings.get(enabled_key))
+            )
+            url_var = tk.StringVar(value=self.settings.get(url_key, ""))
+            ttk.Checkbutton(
+                controls,
+                text=f"{label} auto",
+                variable=enabled_var,
+                style="DiscordSettings.TCheckbutton",
+            ).pack(side=tk.LEFT, padx=(0, 3))
+            ttk.Button(
+                controls,
+                text="Test",
+                command=lambda name=channel, value=url_var: (
+                    self.test_discord_webhook(name, value.get())
+                ),
+                style="DiscordSettings.TButton",
+                width=5,
+            ).pack(side=tk.RIGHT)
+            ttk.Entry(
+                controls,
+                textvariable=url_var,
+                show="*",
+                width=20,
+                style="DiscordSettings.TEntry",
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 3))
+            endpoint_vars[channel] = (enabled_var, url_var)
 
         self.discord_dialog_status = tk.StringVar(value=self.discord_status)
         ttk.Label(
             footer,
             textvariable=self.discord_dialog_status,
-            wraplength=max(140, width - 24),
+            wraplength=max(110, width - 100),
             justify=tk.LEFT,
             style="DiscordSettings.TLabel",
-        ).pack(side=tk.TOP, fill=tk.X, pady=(0, 2))
-        ttk.Separator(footer, orient=tk.HORIZONTAL).pack(
-            side=tk.TOP, fill=tk.X, pady=(0, 2)
-        )
-        buttons = ttk.Frame(footer)
-        buttons.pack(side=tk.TOP, fill=tk.X)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
 
         ttk.Button(
-            buttons,
+            footer,
             text="Save",
             command=lambda: self.save_discord_settings(
-                enabled_var.get(),
-                url_var.get(),
+                endpoint_vars["boss"][0].get(),
+                endpoint_vars["boss"][1].get(),
+                endpoint_vars["castle"][0].get(),
+                endpoint_vars["castle"][1].get(),
                 dialog,
             ),
             style="DiscordSettings.TButton",
+            width=6,
         ).pack(side=tk.LEFT)
-        ttk.Button(
-            buttons,
-            text="Test webhook",
-            command=lambda: self.test_discord_webhook(url_var.get()),
-            style="DiscordSettings.TButton",
-        ).pack(side=tk.RIGHT)
         dialog.geometry(f"{width}x{height}+{x}+{y}")
         dialog.update_idletasks()
         bounds = get_window_geometry(
@@ -1022,29 +1068,52 @@ class BossRespawnTimer:
         if dialog is not None and dialog.winfo_exists():
             dialog.destroy()
 
-    def save_discord_settings(self, enabled, url, dialog=None):
-        url = url.strip()
-        if enabled and not url:
-            messagebox.showerror(
-                "Discord settings not saved",
-                "Enter a Discord webhook URL before enabling posts.",
-                parent=dialog,
-            )
-            return
-        if url:
-            try:
-                validate_webhook_url(url)
-            except WebhookError as error:
+    def save_discord_settings(
+        self,
+        boss_enabled,
+        boss_url,
+        castle_enabled,
+        castle_url,
+        dialog=None,
+    ):
+        channel_values = {
+            "boss": (boss_enabled, boss_url),
+            "castle": (castle_enabled, castle_url),
+        }
+        validated_values = {}
+        for channel, (enabled, url) in channel_values.items():
+            _enabled_key, _url_key, label = DISCORD_CHANNEL_SETTINGS[channel]
+            url = url.strip()
+            if enabled and not url:
                 messagebox.showerror(
                     "Discord settings not saved",
-                    str(error),
+                    f"Enter the {label.lower()} webhook URL before enabling "
+                    "automatic posts.",
                     parent=dialog,
                 )
                 return
+            if url:
+                try:
+                    validate_webhook_url(url)
+                except WebhookError as error:
+                    messagebox.showerror(
+                        "Discord settings not saved",
+                        str(error),
+                        parent=dialog,
+                    )
+                    return
+            validated_values[channel] = (bool(enabled), url)
 
         updated_settings = dict(self.settings)
-        updated_settings["discord_enabled"] = bool(enabled)
-        updated_settings["discord_webhook_url"] = url
+        enabled_labels = []
+        for channel, (enabled_key, url_key, label) in (
+            DISCORD_CHANNEL_SETTINGS.items()
+        ):
+            enabled, url = validated_values[channel]
+            updated_settings[enabled_key] = enabled
+            updated_settings[url_key] = url
+            if enabled:
+                enabled_labels.append(label)
         try:
             save_settings(updated_settings)
         except OSError as error:
@@ -1056,23 +1125,62 @@ class BossRespawnTimer:
             return
 
         self.settings = updated_settings
-        if enabled:
-            self._set_discord_status("Discord updates are enabled.")
+        if enabled_labels:
+            self._set_discord_status(
+                f"Auto posts on: {', '.join(enabled_labels)}."
+            )
         else:
-            self._set_discord_status("Discord posting is disabled.")
+            self._set_discord_status("Automatic posts off.")
 
-    def test_discord_webhook(self, url):
+    def test_discord_webhook(self, channel, url):
+        _enabled_key, _url_key, label = DISCORD_CHANNEL_SETTINGS[channel]
+        kind = f"{channel}_test"
         try:
-            self._submit_discord(url.strip(), build_test_payload(), "test")
+            self._submit_discord(url.strip(), build_test_payload(), kind)
         except WebhookError as error:
-            self._set_discord_status(f"Test failed: {error}")
+            self._set_discord_status(f"{label} webhook test failed: {error}")
             messagebox.showerror(
-                "Discord webhook test failed",
+                f"{label} webhook test failed",
                 str(error),
                 parent=self.discord_dialog,
             )
             return
-        self._set_discord_status("Discord webhook test is being sent.")
+        self._set_discord_status(f"{label} webhook test is being sent.")
+
+    def send_latest_boss_info(self):
+        try:
+            payloads = build_boss_snapshot_payloads(
+                build_respawn_queue(self.kill_log, self.bosses)
+            )
+        except WebhookError as error:
+            self._discord_delivery_result("boss_manual", False, str(error))
+            return
+        self._send_manual_discord_snapshot("boss", payloads)
+
+    def send_latest_castle_info(self):
+        owners = [
+            (castle_name, self.woe_owners.get(castle_name))
+            for castle_name in WOE_CASTLE_NAMES
+        ]
+        try:
+            payloads = build_castle_snapshot_payloads(owners)
+        except WebhookError as error:
+            self._discord_delivery_result("castle_manual", False, str(error))
+            return
+        self._send_manual_discord_snapshot("castle", payloads)
+
+    def _send_manual_discord_snapshot(self, channel, payloads):
+        _enabled_key, url_key, label = DISCORD_CHANNEL_SETTINGS[channel]
+        kind = f"{channel}_manual"
+        url = getattr(self, "settings", {}).get(url_key, "")
+        try:
+            self._submit_discord(url, payloads, kind)
+        except WebhookError as error:
+            self._discord_delivery_result(kind, False, str(error))
+            return
+        self._set_discord_status(
+            f"Latest {label.lower()} snapshot is being sent."
+        )
 
     def _submit_discord(self, url, payload, kind):
         worker = self._get_discord_worker()
@@ -1080,14 +1188,18 @@ class BossRespawnTimer:
 
     def _queue_discord_notification(self, payload, kind="event"):
         settings = getattr(self, "settings", {})
-        if not settings.get("discord_enabled"):
+        if kind not in DISCORD_CHANNEL_SETTINGS:
+            raise ValueError(f"Unsupported Discord notification type: {kind}")
+        enabled_key, url_key, label = DISCORD_CHANNEL_SETTINGS[kind]
+        if not settings.get(enabled_key):
             return
-        url = settings.get("discord_webhook_url", "")
+        url = settings.get(url_key, "")
         if not url:
             self._discord_delivery_result(
                 kind,
                 False,
-                "Discord posting is enabled, but no webhook URL is configured.",
+                f"Automatic {label.lower()} posts are enabled, but no "
+                "webhook URL is configured.",
             )
             return
         try:
@@ -1106,12 +1218,26 @@ class BossRespawnTimer:
     def _discord_delivery_result(self, kind, succeeded, message):
         if self._closing:
             return
-        if kind == "test":
-            prefix = "Test succeeded: " if succeeded else "Test failed: "
+        if kind in ("boss_test", "castle_test"):
+            label = DISCORD_CHANNEL_SETTINGS[kind.split("_", 1)[0]][2]
+            prefix = (
+                f"{label} webhook test succeeded: "
+                if succeeded
+                else f"{label} webhook test failed: "
+            )
+        elif kind in ("boss_manual", "castle_manual"):
+            label = DISCORD_CHANNEL_SETTINGS[kind.split("_", 1)[0]][2]
+            prefix = (
+                f"Latest {label.lower()} snapshot sent: "
+                if succeeded
+                else f"Latest {label.lower()} snapshot failed: "
+            )
         elif kind == "castle":
             prefix = "Castle update sent: " if succeeded else "Castle update failed: "
-        else:
+        elif kind == "boss":
             prefix = "Boss summary sent: " if succeeded else "Boss summary failed: "
+        else:
+            prefix = "Discord update sent: " if succeeded else "Discord update failed: "
         status = prefix + message
         try:
             self.root.after(
@@ -1132,7 +1258,11 @@ class BossRespawnTimer:
                 foreground = "red"
             elif "being sent" in lowered_status:
                 foreground = "#9a6700"
-            elif "sent" in lowered_status or "enabled" in lowered_status:
+            elif (
+                "sent" in lowered_status
+                or "succeeded" in lowered_status
+                or "enabled" in lowered_status
+            ):
                 foreground = "green"
             else:
                 foreground = "#666666"
@@ -1639,7 +1769,7 @@ class BossRespawnTimer:
         )
         if (
             previous_owner is not None
-            and getattr(self, "settings", {}).get("discord_enabled")
+            and getattr(self, "settings", {}).get("castle_discord_enabled")
         ):
             try:
                 payloads = build_castle_change_payloads(
@@ -1678,7 +1808,7 @@ class BossRespawnTimer:
         self.save_kill_log()
         if not getattr(self, "_closing", False):
             self.root.after(0, self.refresh_respawn_queue)
-            if getattr(self, "settings", {}).get("discord_enabled"):
+            if getattr(self, "settings", {}).get("boss_discord_enabled"):
                 detected_at, respawn_at, respawn_minutes = parse_kill_record(
                     record,
                     map_type,

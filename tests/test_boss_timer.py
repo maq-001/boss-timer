@@ -4,7 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from unittest.mock import ANY, Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -155,7 +155,10 @@ class KillLogTests(unittest.TestCase):
         app.root = Mock()
         app.last_detected_timer = None
         app.last_detection_time = None
-        app.settings = {"discord_enabled": True, "discord_webhook_url": "local"}
+        app.settings = {
+            "boss_discord_enabled": True,
+            "boss_discord_webhook_url": "local",
+        }
         app._closing = False
         app._queue_discord_notification = Mock()
 
@@ -216,7 +219,10 @@ class KillLogTests(unittest.TestCase):
         app.root = Mock()
         app.last_detected_timer = None
         app.last_detection_time = None
-        app.settings = {"discord_enabled": True, "discord_webhook_url": "local"}
+        app.settings = {
+            "boss_discord_enabled": True,
+            "boss_discord_webhook_url": "local",
+        }
         app._closing = False
         app._queue_discord_notification = Mock()
         app._discord_delivery_result = Mock()
@@ -637,9 +643,14 @@ class ResponsiveUiTests(unittest.TestCase):
         root.update()
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.root = root
-        app.settings = {"discord_enabled": False, "discord_webhook_url": ""}
+        app.settings = {
+            "boss_discord_enabled": False,
+            "boss_discord_webhook_url": "",
+            "castle_discord_enabled": False,
+            "castle_discord_webhook_url": "",
+        }
         app.discord_dialog = None
-        app.discord_status = "Discord posting is disabled."
+        app.discord_status = "Automatic posts off."
         app.save_discord_settings = Mock()
         app.test_discord_webhook = Mock()
 
@@ -669,24 +680,37 @@ class ResponsiveUiTests(unittest.TestCase):
                 collect(child)
 
         collect(dialog)
-        entry = next(widget for widget in widgets if widget.winfo_class() == "TEntry")
-        enable = next(
+        entries = [
+            widget for widget in widgets if widget.winfo_class() == "TEntry"
+        ]
+        enables = [
             widget for widget in widgets if widget.winfo_class() == "TCheckbutton"
+        ]
+        buttons = [
+            widget for widget in widgets if widget.winfo_class() == "TButton"
+        ]
+        test_buttons = [
+            widget for widget in buttons if widget.cget("text") == "Test"
+        ]
+        save_button = next(
+            widget for widget in buttons if widget.cget("text") == "Save"
         )
-        buttons = {
-            widget.cget("text"): widget
-            for widget in widgets
-            if widget.winfo_class() == "TButton"
-        }
         status_labels = [
             widget
             for widget in widgets
             if widget.winfo_class() == "TLabel"
             and widget.cget("textvariable")
         ]
-        self.assertEqual(set(buttons), {"Save", "Test webhook"})
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(len(enables), 2)
+        self.assertEqual(len(test_buttons), 2)
         self.assertEqual(len(status_labels), 1)
-        essential_widgets = [entry, enable, status_labels[0], *buttons.values()]
+        essential_widgets = [
+            *entries,
+            *enables,
+            *buttons,
+            status_labels[0],
+        ]
         for widget in essential_widgets:
             label = (
                 widget.cget("text")
@@ -706,15 +730,23 @@ class ResponsiveUiTests(unittest.TestCase):
                 dialog.winfo_rooty() + dialog.winfo_height(),
             )
 
-        entered_url = "https://discord.com/api/webhooks/123/token"
-        entry.insert(0, entered_url)
-        buttons["Test webhook"].invoke()
-        app.test_discord_webhook.assert_called_once_with(entered_url)
-        enable.invoke()
-        buttons["Save"].invoke()
+        boss_url = "https://discord.com/api/webhooks/123/boss-token"
+        castle_url = "https://discord.com/api/webhooks/456/castle-token"
+        entries[0].insert(0, boss_url)
+        entries[1].insert(0, castle_url)
+        test_buttons[0].invoke()
+        test_buttons[1].invoke()
+        self.assertEqual(
+            app.test_discord_webhook.call_args_list,
+            [call("boss", boss_url), call("castle", castle_url)],
+        )
+        enables[0].invoke()
+        save_button.invoke()
         app.save_discord_settings.assert_called_once_with(
             True,
-            entered_url,
+            boss_url,
+            False,
+            castle_url,
             dialog,
         )
 
@@ -812,8 +844,12 @@ class ResponsiveUiTests(unittest.TestCase):
         self.assertEqual(load_settings(path), {})
         settings = {
             "always_on_top": True,
-            "discord_enabled": True,
-            "discord_webhook_url": "https://discord.com/api/webhooks/123/token",
+            "boss_discord_enabled": True,
+            "boss_discord_webhook_url": (
+                "https://discord.com/api/webhooks/123/boss-token"
+            ),
+            "castle_discord_enabled": False,
+            "castle_discord_webhook_url": "",
         }
         save_settings(settings, path)
         self.assertEqual(load_settings(path), settings)
@@ -833,17 +869,22 @@ class ResponsiveUiTests(unittest.TestCase):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.settings = {"always_on_top": True, "other_setting": "keep"}
         app._set_discord_status = Mock()
-        webhook_url = "https://discord.com/api/webhooks/123456/token"
+        boss_url = "https://discord.com/api/webhooks/123456/boss-token"
+        castle_url = "https://discord.com/api/webhooks/654321/castle-token"
 
         with patch("boss_timer_final.save_settings") as save:
-            app.save_discord_settings(True, webhook_url)
+            app.save_discord_settings(True, boss_url, False, castle_url)
 
         saved = save.call_args.args[0]
         self.assertEqual(saved["always_on_top"], True)
         self.assertEqual(saved["other_setting"], "keep")
-        self.assertTrue(saved["discord_enabled"])
-        self.assertEqual(saved["discord_webhook_url"], webhook_url)
-        app._set_discord_status.assert_called_once_with("Discord updates are enabled.")
+        self.assertTrue(saved["boss_discord_enabled"])
+        self.assertEqual(saved["boss_discord_webhook_url"], boss_url)
+        self.assertFalse(saved["castle_discord_enabled"])
+        self.assertEqual(saved["castle_discord_webhook_url"], castle_url)
+        app._set_discord_status.assert_called_once_with(
+            "Auto posts on: Boss."
+        )
 
     def test_invalid_discord_settings_are_not_saved_or_echoed(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
@@ -852,11 +893,122 @@ class ResponsiveUiTests(unittest.TestCase):
 
         with patch("boss_timer_final.save_settings") as save, \
                 patch("boss_timer_final.messagebox") as box:
-            app.save_discord_settings(True, secret_url)
+            app.save_discord_settings(True, secret_url, False, "")
 
         save.assert_not_called()
         box.showerror.assert_called_once()
         self.assertNotIn(secret_url, str(box.showerror.call_args))
+
+    def test_auto_notifications_route_to_their_own_webhook(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        boss_url = "https://discord.com/api/webhooks/123/boss-token"
+        castle_url = "https://discord.com/api/webhooks/456/castle-token"
+        app.settings = {
+            "boss_discord_enabled": True,
+            "boss_discord_webhook_url": boss_url,
+            "castle_discord_enabled": True,
+            "castle_discord_webhook_url": castle_url,
+        }
+        app._submit_discord = Mock()
+        payload = {"content": "snapshot", "allowed_mentions": {"parse": []}}
+
+        app._queue_discord_notification(payload, "boss")
+        app._queue_discord_notification(payload, "castle")
+
+        self.assertEqual(
+            app._submit_discord.call_args_list,
+            [
+                call(boss_url, payload, "boss"),
+                call(castle_url, payload, "castle"),
+            ],
+        )
+
+        app.settings["castle_discord_enabled"] = False
+        app._submit_discord.reset_mock()
+        app._queue_discord_notification(payload, "castle")
+        app._submit_discord.assert_not_called()
+
+    def test_manual_boss_snapshot_ignores_auto_toggle_and_preserves_state(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        respawn_at = datetime(2026, 12, 28, 21, 0)
+        record = make_kill_record(datetime(2026, 12, 28, 19, 5), "pk")
+        app.kill_log = {"Orc Hero": {"pk": record}}
+        app.bosses = ["Orc Hero"]
+        app.settings = {
+            "boss_discord_enabled": False,
+            "boss_discord_webhook_url": (
+                "https://discord.com/api/webhooks/123/boss-token"
+            ),
+        }
+        app._submit_discord = Mock()
+        app._set_discord_status = Mock()
+        app.last_detected_timer = ("Orc Hero", "pk")
+        app.last_detection_time = datetime(2026, 12, 28, 19, 5)
+        original_log = {"Orc Hero": {"pk": dict(record)}}
+
+        app.send_latest_boss_info()
+
+        app._submit_discord.assert_called_once()
+        url, payloads, kind = app._submit_discord.call_args.args
+        self.assertEqual(kind, "boss_manual")
+        self.assertEqual(
+            url,
+            "https://discord.com/api/webhooks/123/boss-token",
+        )
+        self.assertIn("Latest boss timer snapshot", payloads[0]["content"])
+        self.assertIn("Orc Hero (PK)", payloads[0]["content"])
+        self.assertNotIn("Boss kill:", payloads[0]["content"])
+        self.assertEqual(app.kill_log, original_log)
+        self.assertEqual(app.last_detected_timer, ("Orc Hero", "pk"))
+
+    def test_manual_castle_snapshot_uses_known_owners_and_unknowns(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.woe_owners = {"Holy Shadow": "Guardians"}
+        app.settings = {
+            "castle_discord_enabled": False,
+            "castle_discord_webhook_url": (
+                "https://discord.com/api/webhooks/456/castle-token"
+            ),
+        }
+        app._submit_discord = Mock()
+        app._set_discord_status = Mock()
+        original_owners = dict(app.woe_owners)
+
+        app.send_latest_castle_info()
+
+        app._submit_discord.assert_called_once()
+        url, payloads, kind = app._submit_discord.call_args.args
+        self.assertEqual(kind, "castle_manual")
+        self.assertEqual(
+            url,
+            "https://discord.com/api/webhooks/456/castle-token",
+        )
+        content = "\n".join(payload["content"] for payload in payloads)
+        self.assertIn("Holy Shadow: Guardians", content)
+        self.assertIn("Bamboo Groove Hill: Unknown", content)
+        self.assertNotIn("ownership changed", content)
+        self.assertEqual(app.woe_owners, original_owners)
+
+    def test_manual_send_reports_missing_channel_webhook(self):
+        app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.kill_log = {}
+        app.bosses = ["Orc Hero"]
+        app.settings = {
+            "boss_discord_enabled": False,
+            "boss_discord_webhook_url": "",
+        }
+        app._submit_discord = Mock(
+            side_effect=WebhookError("Enter a Discord webhook URL.")
+        )
+        app._discord_delivery_result = Mock()
+
+        app.send_latest_boss_info()
+
+        app._discord_delivery_result.assert_called_once()
+        kind, succeeded, message = app._discord_delivery_result.call_args.args
+        self.assertEqual(kind, "boss_manual")
+        self.assertFalse(succeeded)
+        self.assertIn("webhook URL", message)
 
 
 class AnnouncementDetectionTests(unittest.TestCase):
@@ -1062,7 +1214,10 @@ class AnnouncementDetectionTests(unittest.TestCase):
         app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
         app.woe_owners = {}
         app.woe_status = Mock()
-        app.settings = {"discord_enabled": True, "discord_webhook_url": "local"}
+        app.settings = {
+            "castle_discord_enabled": True,
+            "castle_discord_webhook_url": "local",
+        }
         app._queue_discord_notification = Mock()
 
         app.log_woe_event("Guild B", "Bamboo Groove Hill", "Greenwood Lake")

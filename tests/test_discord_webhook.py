@@ -12,7 +12,9 @@ from discord_webhook import (
     MAX_CONTENT_LENGTH,
     WebhookError,
     build_boss_payloads,
+    build_boss_snapshot_payloads,
     build_castle_change_payloads,
+    build_castle_snapshot_payloads,
     build_test_payload,
     post_webhook,
     validate_webhook_url,
@@ -40,18 +42,22 @@ class DiscordWebhookTests(unittest.TestCase):
                 validate_webhook_url(url)
 
     def test_boss_payload_contains_only_the_allowlisted_timer_summary(self):
+        detected_at = datetime(2026, 12, 28, 12, 30)
+        respawn_at = datetime(2026, 12, 28, 14, 25)
+        ready_at = datetime(2026, 12, 28, 10, 0)
         payloads = build_boss_payloads(
             "Orc Hero",
             "pk",
-            datetime(2026, 12, 28, 12, 30),
+            detected_at,
             115,
-            datetime(2026, 12, 28, 14, 25),
+            respawn_at,
             [
                 {
                     "order": "READY",
                     "boss": "Orc Hero",
                     "mode": "Normal",
                     "respawn": "2026-12-28 10:00",
+                    "respawn_timestamp": int(ready_at.timestamp()),
                     "remaining": "READY",
                     "ready": True,
                 },
@@ -60,6 +66,7 @@ class DiscordWebhookTests(unittest.TestCase):
                     "boss": "Orc Hero",
                     "mode": "PK",
                     "respawn": "2026-12-28 14:25",
+                    "respawn_timestamp": int(respawn_at.timestamp()),
                     "remaining": "01:55",
                     "ready": False,
                 },
@@ -71,15 +78,57 @@ class DiscordWebhookTests(unittest.TestCase):
         self.assertEqual(set(payload), {"content", "allowed_mentions"})
         self.assertEqual(payload["allowed_mentions"], {"parse": []})
         self.assertIn("Boss kill: Orc Hero (PK)", payload["content"])
-        self.assertIn("2026-12-28 12:30:00 local", payload["content"])
+        self.assertIn(
+            f"killed <t:{int(detected_at.timestamp())}:F>",
+            payload["content"],
+        )
         self.assertIn("115m", payload["content"])
-        self.assertIn("ETA 2026-12-28 14:25:00", payload["content"])
+        self.assertIn(
+            f"ETA <t:{int(respawn_at.timestamp())}:F> "
+            f"(<t:{int(respawn_at.timestamp())}:R>)",
+            payload["content"],
+        )
         self.assertIn("Current respawn queue", payload["content"])
-        self.assertIn("READY | Orc Hero (Normal)", payload["content"])
-        self.assertIn("NEXT | Orc Hero (PK)", payload["content"])
+        self.assertIn(
+            f"READY | Orc Hero (Normal) | ready since "
+            f"<t:{int(ready_at.timestamp())}:F> "
+            f"(<t:{int(ready_at.timestamp())}:R>)",
+            payload["content"],
+        )
+        self.assertIn(
+            f"NEXT | Orc Hero (PK) | respawns "
+            f"<t:{int(respawn_at.timestamp())}:F> "
+            f"(<t:{int(respawn_at.timestamp())}:R>)",
+            payload["content"],
+        )
         self.assertNotIn("character", payload["content"].lower())
         self.assertNotIn("screenshot", payload["content"].lower())
         self.assertNotIn("raw OCR", payload["content"])
+
+    def test_boss_snapshot_uses_timestamps_without_a_fake_kill_event(self):
+        respawn_at = datetime(2026, 12, 28, 14, 25)
+        payloads = build_boss_snapshot_payloads(
+            [
+                {
+                    "order": "NEXT",
+                    "boss": "Orc Hero",
+                    "mode": "PK",
+                    "respawn_timestamp": int(respawn_at.timestamp()),
+                    "ready": False,
+                }
+            ]
+        )
+
+        self.assertEqual(len(payloads), 1)
+        content = payloads[0]["content"]
+        self.assertIn("Latest boss timer snapshot", content)
+        self.assertIn(
+            f"respawns <t:{int(respawn_at.timestamp())}:F> "
+            f"(<t:{int(respawn_at.timestamp())}:R>)",
+            content,
+        )
+        self.assertNotIn("Boss kill:", content)
+        self.assertNotIn("remaining", content)
 
     def test_boss_snapshot_splits_sequential_messages_without_truncation(self):
         entries = [
@@ -88,6 +137,9 @@ class DiscordWebhookTests(unittest.TestCase):
                 "boss": f"Boss {index:03d}",
                 "mode": "Normal",
                 "respawn": "2026-12-28 14:25",
+                "respawn_timestamp": int(
+                    datetime(2026, 12, 28, 14, 25).timestamp()
+                ),
                 "remaining": "01:55",
                 "ready": False,
             }
@@ -148,6 +200,21 @@ class DiscordWebhookTests(unittest.TestCase):
             "Scarlet Palace: Unknown",
         )
         self.assertNotIn("Greenwood", payload["content"])
+
+    def test_castle_snapshot_marks_unobserved_owners_unknown(self):
+        payloads = build_castle_snapshot_payloads(
+            [
+                ("Holy Shadow", "Guardians"),
+                ("Bamboo Groove Hill", None),
+            ]
+        )
+
+        self.assertEqual(len(payloads), 1)
+        content = payloads[0]["content"]
+        self.assertIn("Latest observed castle-owner snapshot", content)
+        self.assertIn("Holy Shadow: Guardians", content)
+        self.assertIn("Bamboo Groove Hill: Unknown", content)
+        self.assertNotIn("ownership changed", content)
 
     def test_test_payload_does_not_contain_the_webhook_url(self):
         self.assertEqual(
