@@ -73,8 +73,8 @@ if os.path.exists(TESSERACT_PATH):
 
 # Boss respawn times
 RESPAWN_TIMES = {
-    "normal": 115,
-    "pk": 175,
+    "normal": 175,
+    "pk": 115,
 }
 MAP_TYPES = tuple(RESPAWN_TIMES)
 UNPARSED_LEGACY_RECORD = "_legacy_unparsed"

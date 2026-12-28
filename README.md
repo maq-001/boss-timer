@@ -28,7 +28,7 @@ Install Tesseract OCR separately as described in [SETUP.md](SETUP.md). Your loca
 This utility automatically:
 
 1. **Detects boss kills** - Finds wrapped gold announcements near the top of the selected game window and recognizes both boss name and map type
-2. **Logs boss announcements** - Starts a 115-minute Normal or 175-minute PK/PVP countdown
+2. **Logs boss announcements** - Starts a 175-minute Normal or 115-minute PK/PVP countdown
 3. **Shows a respawn queue** - Lists each recorded Normal or PK timer separately, with the next respawn first
 4. **Monitors WoE castles** - Shows 10 fixed, scrollable castle cards grouped by realm, each with its current guild occupant
 5. **Shows character-region OCR** - Displays the text read from the upper-left character area
@@ -70,7 +70,7 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 - Kill any boss in-game
 - The detected announcement updates only its matching Normal or PK timer
 - The queue shows `READY`, `NEXT`, `AFTER`, then later respawns; timers with no recorded kill are hidden
-- Respawn time is local `HH:MM`; remaining time is `H:MM` (Normal 1:55, PK 2:55 at full duration)
+- Respawn time is local `HH:MM`; remaining time is `H:MM` (Normal 2:55, PK 1:55 at full duration)
 
 The queue orders respawns by timing priority; it does not provide map navigation. Legacy single-mode kill logs migrate to separate Normal and PK timers using the current durations. Already separated mode records retain their saved kill times and respawn fields on startup, and unrecognized records are preserved. A malformed JSON file triggers an error instead of being replaced.
 
@@ -85,7 +85,7 @@ The queue orders respawns by timing priority; it does not provide map navigation
 | Separate Normal and PK queue entries per boss | ✅ |
 | WoE castle-control monitor tab | ✅ |
 | Persistent kill logs | ✅ |
-| Normal 115-minute and PK 175-minute durations | ✅ |
+| Normal 175-minute and PK 115-minute durations | ✅ |
 | Reads selected-window frames only (no memory access or injection) | ✅ |
 
 ### Current RO:ZG WoE castles
@@ -130,8 +130,8 @@ Edit `data/bosses.json`:
 The defaults are defined in `boss_timer_final.py`:
 ```python
 RESPAWN_TIMES = {
-    "normal": 115,
-    "pk": 175
+    "normal": 175,
+    "pk": 115
 }
 ```
 Each announcement updates only that boss's matching map-type timer.
@@ -183,8 +183,8 @@ Install to: `C:\Program Files\Tesseract-OCR\`
 ## Respawn Times
 
 Respawn durations:
-- **Normal maps**: 115 minutes
-- **PK/PVP maps**: 175 minutes
+- **Normal maps**: 175 minutes
+- **PK/PVP maps**: 115 minutes
 
 ## Launch
 

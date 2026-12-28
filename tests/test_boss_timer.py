@@ -124,11 +124,11 @@ class KillLogTests(unittest.TestCase):
         )
         values = list(app.tree.rows.values())
         self.assertIn(
-            ("NEXT", "Amon Ra", "Normal", normal_record["respawn_time"][11:16], "1:55"),
+            ("AFTER", "Amon Ra", "Normal", normal_record["respawn_time"][11:16], "2:55"),
             values,
         )
         self.assertIn(
-            ("AFTER", "Amon Ra", "PK", pk_record["respawn_time"][11:16], "2:55"),
+            ("NEXT", "Amon Ra", "PK", pk_record["respawn_time"][11:16], "1:55"),
             values,
         )
         app.refresh_respawn_queue()
@@ -165,19 +165,19 @@ class KillLogTests(unittest.TestCase):
 
         normal = app.kill_log["Amon Ra"]["normal"]
         pk = app.kill_log["Amon Ra"]["pk"]
-        self.assertEqual(RESPAWN_TIMES, {"normal": 115, "pk": 175})
+        self.assertEqual(RESPAWN_TIMES, {"normal": 175, "pk": 115})
         self.assertEqual(normal, normal_record)
-        self.assertEqual(parse_kill_record(normal)[2], 115)
-        self.assertEqual(parse_kill_record(pk)[2], 175)
+        self.assertEqual(parse_kill_record(normal)[2], 175)
+        self.assertEqual(parse_kill_record(pk)[2], 115)
         self.assertEqual(
             datetime.fromisoformat(normal["respawn_time"])
             - datetime.fromisoformat(normal["last_kill"]),
-            timedelta(minutes=115),
+            timedelta(minutes=175),
         )
         self.assertEqual(
             datetime.fromisoformat(pk["respawn_time"])
             - datetime.fromisoformat(pk["last_kill"]),
-            timedelta(minutes=175),
+            timedelta(minutes=115),
         )
         self.assertEqual(app.save_kill_log.call_count, 2)
 
@@ -196,8 +196,8 @@ class KillLogTests(unittest.TestCase):
         )
         ordered_rows = (
             "READY | Orc Hero (Normal)",
-            "NEXT | Amon Ra (Normal)",
-            "AFTER | Amon Ra (PK)",
+            "NEXT | Amon Ra (PK)",
+            "AFTER | Amon Ra (Normal)",
         )
         self.assertTrue(all(row in second_snapshot for row in ordered_rows))
         self.assertEqual(
@@ -269,18 +269,18 @@ class KillLogTests(unittest.TestCase):
         self.assertEqual(migrated["Maya"]["normal"]["note"], "keep this field")
         self.assertEqual(
             migrated["Maya"]["normal"]["respawn_time"],
-            (normal_kill + timedelta(minutes=115)).isoformat(),
+            (normal_kill + timedelta(minutes=175)).isoformat(),
         )
-        self.assertEqual(migrated["Maya"]["normal"]["respawn_minutes"], 115)
+        self.assertEqual(migrated["Maya"]["normal"]["respawn_minutes"], 175)
         self.assertEqual(
             migrated["Orc Lord"]["pk"]["respawn_time"],
-            (pk_kill + timedelta(minutes=175)).isoformat(),
+            (pk_kill + timedelta(minutes=115)).isoformat(),
         )
-        self.assertEqual(migrated["Orc Lord"]["pk"]["respawn_minutes"], 175)
+        self.assertEqual(migrated["Orc Lord"]["pk"]["respawn_minutes"], 115)
         self.assertEqual(migrated["Drake"]["normal"]["killed_at"], normal_kill.isoformat())
         self.assertEqual(
             migrated["Drake"]["normal"]["respawn_time"],
-            (normal_kill + timedelta(minutes=115)).isoformat(),
+            (normal_kill + timedelta(minutes=175)).isoformat(),
         )
 
     def test_migration_preserves_existing_mode_timer_records_and_durations(self):
@@ -291,19 +291,19 @@ class KillLogTests(unittest.TestCase):
                 "normal": {
                     "last_kill": normal_kill.isoformat(),
                     "respawn_time": (
-                        normal_kill + timedelta(minutes=175)
+                        normal_kill + timedelta(minutes=115)
                     ).isoformat(),
                     "map_type": "normal",
-                    "respawn_minutes": 175,
+                    "respawn_minutes": 115,
                     "note": "preserve",
                 },
                 "pk": {
                     "last_kill": pk_kill.isoformat(),
                     "respawn_time": (
-                        pk_kill + timedelta(minutes=115)
+                        pk_kill + timedelta(minutes=175)
                     ).isoformat(),
                     "map_type": "pk",
-                    "respawn_minutes": 115,
+                    "respawn_minutes": 175,
                 },
             }
         }
@@ -312,8 +312,8 @@ class KillLogTests(unittest.TestCase):
 
         self.assertFalse(changed)
         self.assertEqual(migrated, original)
-        self.assertEqual(parse_kill_record(migrated["Maya"]["normal"])[2], 175)
-        self.assertEqual(parse_kill_record(migrated["Maya"]["pk"])[2], 115)
+        self.assertEqual(parse_kill_record(migrated["Maya"]["normal"])[2], 115)
+        self.assertEqual(parse_kill_record(migrated["Maya"]["pk"])[2], 175)
 
     def test_migration_keeps_unrecognized_legacy_records(self):
         record = {"last_kill": "not-a-date", "custom": "preserve"}
@@ -357,7 +357,7 @@ class KillLogTests(unittest.TestCase):
                     saved = json.load(log_file)
 
             self.assertEqual(saved["Maya"]["normal"]["last_kill"], kill_time.isoformat())
-            self.assertEqual(saved["Maya"]["normal"]["respawn_minutes"], 115)
+            self.assertEqual(saved["Maya"]["normal"]["respawn_minutes"], 175)
             self.assertEqual(os.listdir(directory), ["kill_log.json"])
 
     def test_load_does_not_rewrite_existing_mode_timers(self):
@@ -367,18 +367,18 @@ class KillLogTests(unittest.TestCase):
                 "normal": {
                     "last_kill": kill_time.isoformat(),
                     "respawn_time": (
-                        kill_time + timedelta(minutes=175)
+                        kill_time + timedelta(minutes=115)
                     ).isoformat(),
                     "map_type": "normal",
-                    "respawn_minutes": 175,
+                    "respawn_minutes": 115,
                 },
                 "pk": {
                     "last_kill": kill_time.isoformat(),
                     "respawn_time": (
-                        kill_time + timedelta(minutes=115)
+                        kill_time + timedelta(minutes=175)
                     ).isoformat(),
                     "map_type": "pk",
-                    "respawn_minutes": 115,
+                    "respawn_minutes": 175,
                 },
             }
         }
@@ -431,11 +431,11 @@ class KillLogTests(unittest.TestCase):
 
         self.assertEqual(
             timer_display_values(normal_record, "normal", now),
-            ("10:59", "0:00"),
+            ("11:59", "0:00"),
         )
         self.assertEqual(
             timer_display_values(pk_record, "pk", now),
-            ("14:55", "2:55"),
+            ("13:55", "1:55"),
         )
 
     def test_positive_countdown_rounds_up_and_expired_countdown_is_zero(self):
@@ -459,14 +459,14 @@ class KillLogTests(unittest.TestCase):
                 "normal": make_kill_record(now - timedelta(minutes=176), "normal"),
             },
             "Amon Ra": {
-                "normal": make_kill_record(now - timedelta(minutes=110), "normal"),
-                "pk": make_kill_record(now - timedelta(minutes=160), "pk"),
+                "normal": make_kill_record(now - timedelta(minutes=170), "normal"),
+                "pk": make_kill_record(now - timedelta(minutes=100), "pk"),
             },
             "Orc Lord": {
-                "pk": make_kill_record(now - timedelta(minutes=160), "pk"),
+                "pk": make_kill_record(now - timedelta(minutes=100), "pk"),
             },
             "Maya": {
-                "normal": make_kill_record(now - timedelta(minutes=95), "normal"),
+                "normal": make_kill_record(now - timedelta(minutes=155), "normal"),
             },
             "Drake": {},
         }
