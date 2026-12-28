@@ -43,8 +43,8 @@ class DiscordWebhookTests(unittest.TestCase):
             "Orc Hero",
             "pk",
             datetime(2026, 12, 28, 12, 30),
-            115,
-            datetime(2026, 12, 28, 14, 25),
+            175,
+            datetime(2026, 12, 28, 15, 25),
             [
                 {
                     "order": "READY",
@@ -58,8 +58,8 @@ class DiscordWebhookTests(unittest.TestCase):
                     "order": "NEXT",
                     "boss": "Orc Hero",
                     "mode": "PK",
-                    "respawn": "2026-12-28 14:25",
-                    "remaining": "01:55",
+                    "respawn": "2026-12-28 15:25",
+                    "remaining": "02:55",
                     "ready": False,
                 },
             ],
@@ -71,8 +71,8 @@ class DiscordWebhookTests(unittest.TestCase):
         self.assertEqual(payload["allowed_mentions"], {"parse": []})
         self.assertIn("Boss kill: Orc Hero (PK)", payload["content"])
         self.assertIn("2026-12-28 12:30:00 local", payload["content"])
-        self.assertIn("115m", payload["content"])
-        self.assertIn("ETA 2026-12-28 14:25:00", payload["content"])
+        self.assertIn("175m", payload["content"])
+        self.assertIn("ETA 2026-12-28 15:25:00", payload["content"])
         self.assertIn("Current respawn queue", payload["content"])
         self.assertIn("READY | Orc Hero (Normal)", payload["content"])
         self.assertIn("NEXT | Orc Hero (PK)", payload["content"])
@@ -96,8 +96,8 @@ class DiscordWebhookTests(unittest.TestCase):
             "Orc Hero",
             "normal",
             datetime(2026, 12, 28, 12, 30),
-            175,
-            datetime(2026, 12, 28, 15, 25),
+            115,
+            datetime(2026, 12, 28, 14, 25),
             entries,
         )
 

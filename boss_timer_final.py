@@ -73,8 +73,8 @@ if os.path.exists(TESSERACT_PATH):
 
 # Boss respawn times
 RESPAWN_TIMES = {
-    "normal": 175,
-    "pk": 115,
+    "normal": 115,
+    "pk": 175,
 }
 MAP_TYPES = tuple(RESPAWN_TIMES)
 UNPARSED_LEGACY_RECORD = "_legacy_unparsed"
@@ -192,9 +192,15 @@ def parse_kill_record(kill_data, map_type=None):
     map_type = map_type or kill_data.get("map_type")
     if not isinstance(map_type, str):
         return None
-    respawn_minutes = RESPAWN_TIMES.get(map_type)
-    if respawn_minutes is None:
+    if map_type not in RESPAWN_TIMES:
         return None
+    respawn_minutes = kill_data.get("respawn_minutes")
+    if (
+        not isinstance(respawn_minutes, int)
+        or isinstance(respawn_minutes, bool)
+        or respawn_minutes <= 0
+    ):
+        respawn_minutes = RESPAWN_TIMES[map_type]
     return kill_time, respawn_time, respawn_minutes
 
 
@@ -326,8 +332,13 @@ def migrate_kill_log(data):
         boss_timers = {}
         for key, record in boss_data.items():
             if key in RESPAWN_TIMES:
-                record, record_changed = _normalize_timer_record(record, key)
-                changed = changed or record_changed
+                if not (
+                    isinstance(record, dict)
+                    and "last_kill" in record
+                    and "respawn_time" in record
+                ):
+                    record, record_changed = _normalize_timer_record(record, key)
+                    changed = changed or record_changed
             boss_timers[key] = record
         migrated[boss] = boss_timers
 
