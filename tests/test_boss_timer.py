@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import unittest
 from unittest.mock import ANY, Mock, call, patch
 
@@ -58,24 +59,34 @@ class FakeTree:
         self.updates = []
         self.moves = []
         self.rows = {}
+        self.tags = {}
         self.order = []
         self.next_id = 1
+        self.options = {}
+        self.headings = {}
 
-    def insert(self, _parent, _index, values):
-        item_id = f"row-{self.next_id}"
+    def exists(self, item_id):
+        return item_id in self.rows
+
+    def insert(self, _parent, _index, iid=None, values=(), tags=()):
+        item_id = iid or f"row-{self.next_id}"
         self.next_id += 1
         self.rows[item_id] = values
+        self.tags[item_id] = tags
         index = _index if isinstance(_index, int) else len(self.order)
         self.order.insert(index, item_id)
         self.updates.append((item_id, values))
         return item_id
 
-    def item(self, item_id, option=None, values=None):
+    def item(self, item_id, option=None, values=None, tags=None):
         if values is not None:
             self.rows[item_id] = values
             self.updates.append((item_id, values))
-        elif option == "values":
+        if tags is not None:
+            self.tags[item_id] = tags
+        if option == "values":
             return self.rows[item_id]
+        return {"values": self.rows[item_id], "tags": self.tags[item_id]}
 
     def move(self, item_id, parent, index):
         self.order.remove(item_id)
@@ -84,10 +95,23 @@ class FakeTree:
 
     def delete(self, item_id):
         del self.rows[item_id]
+        self.tags.pop(item_id, None)
         self.order.remove(item_id)
 
     def get_children(self):
         return list(self.order)
+
+    def heading(self, column, **options):
+        self.headings[column] = options
+
+    def configure(self, **options):
+        self.options.update(options)
+
+    def tag_configure(self, _tag, **_options):
+        pass
+
+    def cget(self, option):
+        return self.options[option]
 
 
 class KillLogTests(unittest.TestCase):
@@ -96,8 +120,12 @@ class KillLogTests(unittest.TestCase):
         app.kill_log = {"Amon Ra": timers}
         app.bosses = bosses or ["Amon Ra"]
         app.tree_items = {}
+        app.section_item_ids = {}
         app.tree = FakeTree()
         app.queue_status = Mock()
+        app.root = Mock()
+        app._closing = False
+        app._boss_fit_pending = False
         return app
 
     def test_incomplete_persisted_record_is_hidden_and_preserved(self):
@@ -107,7 +135,10 @@ class KillLogTests(unittest.TestCase):
         app.refresh_respawn_queue()
 
         self.assertEqual(app.kill_log["Amon Ra"]["normal"], record)
-        self.assertEqual(app.tree.rows, {})
+        self.assertEqual(
+            set(app.tree.rows),
+            {"queue-ready-section", "queue-waiting-section"},
+        )
         app.queue_status.configure.assert_called_once_with(text="No recorded respawns")
 
     def test_refresh_renders_one_row_per_recorded_mode(self):
@@ -124,15 +155,27 @@ class KillLogTests(unittest.TestCase):
         )
         values = list(app.tree.rows.values())
         self.assertIn(
-            ("AFTER", "Amon Ra", "Normal", normal_record["respawn_time"][11:16], "2:55"),
+            (
+                "AFTER",
+                "Amon Ra",
+                "Normal",
+                normal_record["respawn_time"][11:16],
+                "2 hr 55 min",
+            ),
             values,
         )
         self.assertIn(
-            ("NEXT", "Amon Ra", "PK", pk_record["respawn_time"][11:16], "1:55"),
+            (
+                "NEXT",
+                "Amon Ra",
+                "PK",
+                pk_record["respawn_time"][11:16],
+                "1 hr 55 min",
+            ),
             values,
         )
         app.refresh_respawn_queue()
-        self.assertEqual(len(app.tree.rows), 2)
+        self.assertEqual(len(app.tree.rows), 4)
         self.assertEqual(
             app.queue_status.configure.call_args.kwargs["text"],
             "0 ready | 2 upcoming",
@@ -149,6 +192,7 @@ class KillLogTests(unittest.TestCase):
                 )
             }
         }
+        app.kill_log_lock = threading.Lock()
         app.tree_items = {"Amon Ra": "row-1"}
         app.tree = FakeTree()
         app.save_kill_log = Mock()
@@ -214,6 +258,7 @@ class KillLogTests(unittest.TestCase):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.bosses = ["Amon Ra"]
         app.kill_log = {}
+        app.kill_log_lock = threading.Lock()
         app.tree_items = {}
         app.save_kill_log = Mock()
         app.root = Mock()
@@ -437,11 +482,11 @@ class KillLogTests(unittest.TestCase):
 
         self.assertEqual(
             timer_display_values(normal_record, "normal", now),
-            ("11:59", "0:00"),
+            ("11:59", "0 hr 0 min"),
         )
         self.assertEqual(
             timer_display_values(pk_record, "pk", now),
-            ("13:55", "1:55"),
+            ("13:55", "1 hr 55 min"),
         )
 
     def test_positive_countdown_rounds_up_and_expired_countdown_is_zero(self):
@@ -452,10 +497,13 @@ class KillLogTests(unittest.TestCase):
             "map_type": "pk",
         }
 
-        self.assertEqual(timer_display_values(timer, "pk", now), ("12:00", "0:01"))
+        self.assertEqual(
+            timer_display_values(timer, "pk", now),
+            ("12:00", "0 hr 1 min"),
+        )
         self.assertEqual(
             timer_display_values(timer, "pk", now + timedelta(seconds=2)),
-            ("12:00", "0:00"),
+            ("12:00", "0 hr 0 min"),
         )
 
     def test_queue_splits_modes_and_orders_ready_then_next_respawns(self):
@@ -489,16 +537,17 @@ class KillLogTests(unittest.TestCase):
                 for entry in queue
             ],
             [
-                ("READY", "Baphomet", "Normal", "0:00"),
-                ("NEXT", "Amon Ra", "Normal", "0:05"),
-                ("AFTER", "Amon Ra", "PK", "0:15"),
-                ("#3", "Orc Lord", "PK", "0:15"),
-                ("#4", "Maya", "Normal", "0:20"),
+                ("READY", "Baphomet", "Normal", "0 hr 0 min"),
+                ("NEXT", "Amon Ra", "Normal", "0 hr 5 min"),
+                ("AFTER", "Amon Ra", "PK", "0 hr 15 min"),
+                ("#3", "Orc Lord", "PK", "0 hr 15 min"),
+                ("#4", "Maya", "Normal", "0 hr 20 min"),
             ],
         )
 
-    def test_repeated_banner_refreshes_deduplication_window(self):
+    def test_active_respawn_window_ignores_duplicate_banner(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.kill_log_lock = threading.Lock()
         app.last_detected_timer = ("Orc Hero", "pk")
         app.last_detection_time = datetime.now() - timedelta(seconds=9)
         app.save_kill_log = Mock()
@@ -509,10 +558,11 @@ class KillLogTests(unittest.TestCase):
         app.log_boss_kill("Orc Hero", "pk")
 
         app.save_kill_log.assert_not_called()
-        self.assertGreater(app.last_detection_time, previous_detection)
+        self.assertEqual(app.last_detection_time, previous_detection)
 
     def test_different_map_type_for_same_boss_is_not_debounced(self):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
+        app.kill_log_lock = threading.Lock()
         app.last_detected_timer = ("Orc Hero", "normal")
         app.last_detection_time = datetime.now()
         app.kill_log = {
@@ -574,7 +624,8 @@ class ResponsiveUiTests(unittest.TestCase):
         for sw, sh, dpi in ((2560, 1440, 2.0), (1920, 1080, 1.0), (3840, 2160, 1.5)):
             width, height = fit_window_to_screen(sw, sh, dpi)
             fraction = width * height / (sw * sh)
-            self.assertAlmostEqual(fraction, 0.10, delta=0.01)
+            expected_fraction = 0.12 if dpi == 2.0 else 0.10
+            self.assertAlmostEqual(fraction, expected_fraction, delta=0.01)
 
     def test_ui_scale_is_clamped_and_dpi_aware(self):
         self.assertAlmostEqual(ui_scale_for_screen(1920, 1080), 0.8)
@@ -1225,7 +1276,8 @@ class AnnouncementDetectionTests(unittest.TestCase):
     def test_normal_announcement_maps_to_normal_timer(self):
         self.assertEqual(
             self.app.parse_announcement(
-                "Scouting Team Report! Orc Hero was defeated."
+                "Scouting Team Report! Breaking news! Orc Hero, the strongest "
+                "boss in Normal, has been defeated by adventurers."
             ),
             ("Orc Hero", "normal"),
         )
@@ -1292,6 +1344,7 @@ class AnnouncementDetectionTests(unittest.TestCase):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
         app.woe_owners = {}
+        app.save_castle_owners = Mock()
         app.settings = {}
         app.woe_status = Mock()
 
@@ -1319,6 +1372,7 @@ class AnnouncementDetectionTests(unittest.TestCase):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
         app.woe_owners = {}
+        app.save_castle_owners = Mock()
         app.settings = {}
         app.woe_status = Mock()
 
@@ -1339,6 +1393,7 @@ class AnnouncementDetectionTests(unittest.TestCase):
         app = BossRespawnTimer.__new__(BossRespawnTimer)
         app.woe_castles = {castle: Mock() for castle in WOE_CASTLE_NAMES}
         app.woe_owners = {}
+        app.save_castle_owners = Mock()
         app.woe_status = Mock()
         app.settings = {
             "castle_discord_enabled": True,
@@ -1389,6 +1444,7 @@ class CaptureFallbackTests(unittest.TestCase):
         app.announce_label = FakeLabel()
         app.extract_text = Mock()
         app.detect_announcement = Mock()
+        app.monitor_state_last_saved = float("inf")
         geometry = WindowGeometry(1, (0, 0, 1920, 1080), (0, 0, 1920, 1080))
 
         def stop_monitoring(_delay):

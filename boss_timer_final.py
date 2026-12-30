@@ -15,6 +15,7 @@ from window_capture import (
     position_window,
     region_to_physical_bbox,
 )
+from ocr_diagnostics import OcrDiagnostics
 
 # Set process awareness before Tk or other windowing libraries initialize.
 enable_process_dpi_awareness()
@@ -49,6 +50,9 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "data")
 BOSS_LIST_FILE = os.path.join(DATA_DIR, "bosses.json")
 KILL_LOG_FILE = os.path.join(DATA_DIR, "kill_log.json")
+CASTLE_OWNERS_FILE = os.path.join(DATA_DIR, "castle_owners.json")
+MONITORING_STATE_FILE = os.path.join(DATA_DIR, "monitoring_state.json")
+OCR_DIAGNOSTICS_DIR = os.path.join(DATA_DIR, "diagnostics")
 
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 DISCORD_CHANNEL_SETTINGS = {
@@ -262,14 +266,54 @@ def timer_display_values(kill_data, map_type, now=None):
     time_left = respawn_time - now
     remaining_seconds = time_left.total_seconds()
     if remaining_seconds <= 0:
-        time_left_text = "0:00"
+        time_left_text = "0 hr 0 min"
     else:
         remaining_minutes = math.ceil(remaining_seconds / 60)
         hours, minutes = divmod(remaining_minutes, 60)
-        time_left_text = f"{hours}:{minutes:02d}"
+        time_left_text = f"{hours} hr {minutes} min"
     if respawn_time.tzinfo is not None:
         respawn_time = respawn_time.astimezone()
     return respawn_time.strftime("%H:%M"), time_left_text
+
+
+def _as_local_datetime(value):
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+    if not isinstance(value, datetime):
+        raise ValueError("Monitoring timestamps must be ISO-formatted datetimes.")
+    return value.astimezone()
+
+
+def local_utc_offset_label(value=None):
+    local_time = (
+        datetime.now().astimezone()
+        if value is None
+        else _as_local_datetime(value)
+    )
+    offset = local_time.utcoffset() or timedelta(0)
+    offset_minutes = int(offset.total_seconds() // 60)
+    sign = "+" if offset_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(offset_minutes), 60)
+    return f"UTC{sign}{hours:02d}:{minutes:02d}"
+
+
+def format_monitoring_gap(start, end):
+    start_local = _as_local_datetime(start)
+    end_local = _as_local_datetime(end)
+    elapsed_seconds = end_local.timestamp() - start_local.timestamp()
+    if elapsed_seconds <= 0:
+        return ""
+
+    elapsed_minutes = math.ceil(elapsed_seconds / 60)
+    hours, minutes = divmod(elapsed_minutes, 60)
+    start_text = (
+        f"{start_local:%Y-%m-%d %H:%M} {local_utc_offset_label(start_local)}"
+    )
+    end_text = f"{end_local:%Y-%m-%d %H:%M} {local_utc_offset_label(end_local)}"
+    return (
+        f"Missed announcements while monitoring was stopped: {start_text} "
+        f"to {end_text} ({hours} hr {minutes} min)."
+    )
 
 
 def _now_for_timestamp(timestamp, now=None):
@@ -489,6 +533,13 @@ def announcement_region_for_window(geometry):
     )
 
 
+def announcement_ocr_crop_bounds(width, height):
+    """Keep side HUD text out of OCR for wide, full-window announcement crops."""
+    if width >= 1200:
+        return (round(width * 0.25), 0, round(width * 0.75), height)
+    return (0, 0, width, height)
+
+
 REFERENCE_SCREEN = (1920, 1080)
 COMPACT_FACTOR = 0.8
 CHARACTER_REGION = (22, 26, 120, 42)
@@ -505,6 +556,18 @@ def ui_scale_for_screen(screen_width, screen_height, dpi_scale=1.0):
     logical_h = screen_height / dpi_scale
     ratio = min(logical_w / REFERENCE_SCREEN[0], logical_h / REFERENCE_SCREEN[1])
     return max(0.8, min(1.25, ratio)) * COMPACT_FACTOR
+
+
+def ui_resize_scale(base_width, base_height, width, height):
+    """Scale content down with the window while keeping text usable."""
+    return max(
+        0.7,
+        min(
+            1.0,
+            width / max(1, base_width),
+            height / max(1, base_height),
+        ),
+    )
 
 
 def fit_dialog_to_screen(
@@ -525,7 +588,13 @@ def fit_dialog_to_screen(
     )
 
 
-def fit_window_to_screen(screen_width, screen_height, dpi_scale=1.0, margin=32):
+def fit_window_to_screen(
+    screen_width,
+    screen_height,
+    dpi_scale=1.0,
+    margin=32,
+    minimum_height=360,
+):
     """Window size (physical px) covering ~10% of the screen, never below a
     minimum and never larger than the screen."""
     dpi_scale = dpi_scale if dpi_scale and dpi_scale > 0 else 1.0
@@ -535,7 +604,7 @@ def fit_window_to_screen(screen_width, screen_height, dpi_scale=1.0, margin=32):
     width = (area * 0.9) ** 0.5
     height = area / width
     width = max(MIN_WINDOW_SIZE[0], width)
-    height = max(MIN_WINDOW_SIZE[1], height)
+    height = max(minimum_height, height)
     width = min(width, max(MIN_WINDOW_SIZE[0], logical_w - margin))
     height = min(height, max(MIN_WINDOW_SIZE[1], logical_h - margin))
     return round(width * dpi_scale), round(height * dpi_scale)
@@ -567,7 +636,7 @@ class WindowFinder:
 class BossRespawnTimer:
     def __init__(self, root):
         self.root = root
-        self.root.title("MaqTools-RO - Ragnarok Boss Timer")
+        self.root.title("MaqTools-RO Beta 1.1")
         self.settings = load_settings()
         self.discord_worker = None
         self.discord_worker_lock = threading.Lock()
@@ -606,8 +675,13 @@ class BossRespawnTimer:
             self.discord_status_color = "#666666"
         self.discord_status_var = tk.StringVar(value=self.discord_status)
         self.discord_status_label = None
+        self.ocr_status_var = tk.StringVar(
+            value="Select a Ragnarok client to begin."
+        )
         self._closing = False
+        self._boss_fit_pending = False
         dpi_scale = self.root.winfo_fpixels("1i") / 96
+        self.dpi_scale = dpi_scale
         base_dpi = self.root.winfo_fpixels("1i")
         self.ui_scale = ui_scale_for_screen(
             self.root.winfo_screenwidth(),
@@ -616,36 +690,80 @@ class BossRespawnTimer:
         )
         # Tk point sizes follow tk scaling, so this scales every font at once.
         self.root.tk.call("tk", "scaling", base_dpi / 72 * self.ui_scale)
+        self.base_tk_scaling = base_dpi / 72 * self.ui_scale
         px = dpi_scale * self.ui_scale
+        minimum_height = min(
+            360,
+            max(
+                1,
+                self.root.winfo_screenheight() / dpi_scale - 48,
+            ),
+        )
         width, height = fit_window_to_screen(
             self.root.winfo_screenwidth(),
             self.root.winfo_screenheight(),
             dpi_scale,
+            minimum_height=minimum_height,
+        )
+        width = max(
+            width,
+            min(680, max(320, self.root.winfo_screenwidth() - round(32 * dpi_scale))),
         )
         self.root.geometry(f"{width}x{height}")
+        self.base_window_size = (width, height)
+        self.resize_scale = 1.0
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        minimum_width = min(
+            round(max(MIN_WINDOW_SIZE[0], 320) * dpi_scale),
+            max(1, screen_width - round(32 * dpi_scale)),
+        )
+        minimum_height = min(
+            round(minimum_height * dpi_scale),
+            max(1, screen_height - round(32 * dpi_scale)),
+        )
         self.root.minsize(
-            round(MIN_WINDOW_SIZE[0] * dpi_scale),
-            round(MIN_WINDOW_SIZE[1] * dpi_scale),
+            minimum_width,
+            minimum_height,
         )
         self.root.resizable(True, True)
         self.root.attributes("-topmost", bool(self.settings.get("always_on_top")))
-        self.row_height = max(14, round(24 * px))
-        self.tree_min_width = round(240 * px)
+        self.row_height = max(12, round(20 * px))
+        self.base_row_height = self.row_height
+        self.queue_fit_row_height = None
         
         self.bosses = []
         self.kill_log = {}
+        self.kill_log_lock = threading.Lock()
         self.selected_window = None
         self.window_name = None
         self.monitoring = False
+        self.monitor_state_lock = threading.Lock()
+        self.last_monitoring_stopped_at = None
+        self.monitoring_gap_message = ""
+        self.monitor_state_last_saved = 0.0
         self.last_detected_timer = None
         self.last_detection_time = None
         self.woe_castles = {}
         self.woe_owners = {}
         self.detected_character = None
+        self.manual_boss_var = None
+        self.manual_map_var = None
+        self.manual_kill_time_var = None
+        self.manual_castle_var = None
+        self.manual_guild_var = None
+        self.ocr_diagnostics = OcrDiagnostics(
+            OCR_DIAGNOSTICS_DIR,
+            max_images=300,
+            max_age_days=7,
+        )
+        self._latest_announcement_diagnostic = None
         
+        self._load_monitoring_state()
         self.load_data()
         self.create_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.close_application)
+        self._schedule_boss_fit()
         self.update_timers()
         
     def load_data(self):
@@ -667,6 +785,7 @@ class BossRespawnTimer:
                 ) from exc
             if migrated:
                 self.save_kill_log()
+        self.load_castle_owners()
     
     def save_kill_log(self):
         """Atomically save the kill log."""
@@ -689,15 +808,158 @@ class BossRespawnTimer:
         finally:
             if temporary_path and os.path.exists(temporary_path):
                 os.remove(temporary_path)
+
+    def _load_monitoring_state(self):
+        try:
+            with open(MONITORING_STATE_FILE, "r", encoding="utf-8") as file:
+                state = json.load(file)
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(
+                f"Cannot load monitoring history from {MONITORING_STATE_FILE}: {error}"
+            ) from error
+        if not isinstance(state, dict) or not isinstance(
+            state.get("active", False),
+            bool,
+        ):
+            raise RuntimeError(
+                f"Monitoring history in {MONITORING_STATE_FILE} is invalid."
+            )
+
+        def parse_timestamp(field):
+            value = state.get(field)
+            if value is None:
+                return None
+            try:
+                return _as_local_datetime(value)
+            except (TypeError, ValueError) as error:
+                raise RuntimeError(
+                    f"Monitoring history in {MONITORING_STATE_FILE} is invalid."
+                ) from error
+
+        last_heartbeat = parse_timestamp("last_heartbeat")
+        stopped_at = parse_timestamp("stopped_at")
+        if state.get("active"):
+            stopped_at = last_heartbeat or stopped_at or datetime.now().astimezone()
+            self.last_monitoring_stopped_at = stopped_at
+            self._save_monitoring_state(False, stopped_at)
+        else:
+            self.last_monitoring_stopped_at = stopped_at
+        if self.last_monitoring_stopped_at is not None:
+            self.monitoring_gap_message = format_monitoring_gap(
+                self.last_monitoring_stopped_at,
+                datetime.now().astimezone(),
+            )
+
+    def _save_monitoring_state(self, active, timestamp, stopped_at=None):
+        timestamp = _as_local_datetime(timestamp)
+        if active and stopped_at is None:
+            stopped_at = self.last_monitoring_stopped_at
+        if not active:
+            stopped_at = timestamp
+        state = {
+            "active": bool(active),
+            "last_heartbeat": timestamp.isoformat(),
+            "stopped_at": (
+                _as_local_datetime(stopped_at).isoformat()
+                if stopped_at is not None
+                else None
+            ),
+        }
+        directory = os.path.dirname(MONITORING_STATE_FILE) or DATA_DIR
+        os.makedirs(directory, exist_ok=True)
+        temporary_path = None
+        with self.monitor_state_lock:
+            if active and not self.monitoring:
+                return
+            try:
+                with tempfile.NamedTemporaryFile(
+                    "w",
+                    encoding="utf-8",
+                    dir=directory,
+                    prefix=".monitoring_state.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as temporary_file:
+                    temporary_path = temporary_file.name
+                    json.dump(state, temporary_file, indent=2)
+                os.replace(temporary_path, MONITORING_STATE_FILE)
+                temporary_path = None
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
+                    os.remove(temporary_path)
+
+    def load_castle_owners(self):
+        if not os.path.exists(CASTLE_OWNERS_FILE):
+            self.woe_owners = {}
+            return
+        try:
+            with open(CASTLE_OWNERS_FILE, "r", encoding="utf-8") as file:
+                data = json.load(file)
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(
+                f"Cannot load castle ownership from {CASTLE_OWNERS_FILE}: {error}"
+            ) from error
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                f"Castle ownership in {CASTLE_OWNERS_FILE} must be a JSON object."
+            )
+
+        owners = {}
+        for castle_name, guild in data.items():
+            castle = normalize_woe_castle_name(castle_name)
+            if (
+                castle not in WOE_CASTLE_NAMES
+                or not isinstance(guild, str)
+                or not guild.strip()
+            ):
+                raise RuntimeError(
+                    f"Invalid castle ownership record in {CASTLE_OWNERS_FILE}."
+                )
+            owners[castle] = guild.strip()
+        self.woe_owners = owners
+
+    def save_castle_owners(self, owners):
+        normalized = {}
+        for castle_name, guild in owners.items():
+            castle = normalize_woe_castle_name(castle_name)
+            if (
+                castle not in WOE_CASTLE_NAMES
+                or not isinstance(guild, str)
+                or not guild.strip()
+            ):
+                raise ValueError("Castle owner records must use a known castle and guild.")
+            normalized[castle] = guild.strip()
+
+        directory = os.path.dirname(CASTLE_OWNERS_FILE) or DATA_DIR
+        os.makedirs(directory, exist_ok=True)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=directory,
+                prefix=".castle_owners.",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = temporary_file.name
+                json.dump(normalized, temporary_file, indent=2)
+            os.replace(temporary_path, CASTLE_OWNERS_FILE)
+            temporary_path = None
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.remove(temporary_path)
     
     def create_ui(self):
         """Create user interface"""
         style = ttk.Style(self.root)
-        style.configure("TLabel", font=("Arial", 9))
-        style.configure("TLabelframe.Label", font=("Arial", 9, "bold"))
-        style.configure("TButton", font=("Arial", 9))
-        style.configure("Treeview", font=("Arial", 9), rowheight=self.row_height)
-        style.configure("Treeview.Heading", font=("Arial", 9, "bold"), padding=(4, 2))
+        style.configure("TLabel", font=("Arial", 8))
+        style.configure("TLabelframe.Label", font=("Arial", 8, "bold"))
+        style.configure("TButton", font=("Arial", 8))
+        style.configure("Treeview", font=("Arial", 8), rowheight=self.row_height)
+        style.configure("Treeview.Heading", font=("Arial", 8, "bold"), padding=(3, 1))
 
         toolbar = ttk.Frame(self.root)
         toolbar.pack(side=tk.TOP, fill=tk.X)
@@ -708,11 +970,12 @@ class BossRespawnTimer:
             variable=self.pin_var,
             command=self.toggle_always_on_top,
         ).pack(side=tk.RIGHT, padx=6)
-        ttk.Button(
+        self.discord_settings_button = ttk.Button(
             toolbar,
             text="Discord settings",
             command=self.open_discord_settings,
-        ).pack(side=tk.RIGHT, padx=3)
+        )
+        self.discord_settings_button.pack(side=tk.RIGHT, padx=3)
         self.discord_status_label = ttk.Label(
             toolbar,
             textvariable=self.discord_status_var,
@@ -720,7 +983,12 @@ class BossRespawnTimer:
             font=("Arial", 7),
             foreground=self.discord_status_color,
         )
-        self.discord_status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.discord_status_label.pack(
+            side=tk.LEFT,
+            fill=tk.X,
+            expand=True,
+            padx=6,
+        )
 
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill=tk.BOTH, expand=True)
@@ -729,20 +997,60 @@ class BossRespawnTimer:
         self.notebook.add(self.boss_tab, text="Boss Timers")
         self.notebook.add(self.woe_tab, text="WoE Castles")
 
-        step1_frame = ttk.LabelFrame(self.boss_tab, text="Window", padding=4)
-        step1_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
+        boss_scroll_frame = ttk.Frame(self.boss_tab)
+        boss_scroll_frame.pack(fill=tk.BOTH, expand=True)
+        self.boss_canvas = tk.Canvas(
+            boss_scroll_frame,
+            highlightthickness=0,
+            borderwidth=0,
+        )
+        self.boss_scrollbar = ttk.Scrollbar(
+            boss_scroll_frame,
+            orient=tk.VERTICAL,
+            command=self.boss_canvas.yview,
+        )
+        self.boss_canvas.configure(yscrollcommand=self.boss_scrollbar.set)
+        self.boss_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.boss_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.boss_content = ttk.Frame(self.boss_canvas)
+        self.boss_content_window = self.boss_canvas.create_window(
+            (0, 0),
+            window=self.boss_content,
+            anchor=tk.NW,
+        )
+
+        def update_boss_scroll_region(_event):
+            self.boss_canvas.configure(
+                scrollregion=self.boss_canvas.bbox("all")
+            )
+            self.root.after_idle(self._update_boss_scrollbar)
+
+        def update_boss_content_width(event):
+            self.boss_canvas.itemconfigure(
+                self.boss_content_window,
+                width=event.width,
+            )
+            self._schedule_boss_fit()
+
+        self.boss_content.bind("<Configure>", update_boss_scroll_region)
+        self.boss_canvas.bind("<Configure>", update_boss_content_width)
+
+        controls_frame = ttk.Frame(self.boss_content, padding=(5, 3))
+        controls_frame.pack(side=tk.TOP, fill=tk.X)
+        client_row = ttk.Frame(controls_frame)
+        client_row.pack(side=tk.TOP, fill=tk.X)
         self.select_button = ttk.Button(
-            step1_frame,
+            client_row,
             text="Select Client",
             command=self.select_window,
-            width=13,
+            width=12,
         )
         self.select_button.pack(side=tk.LEFT, padx=3)
         self.window_label = ttk.Label(
-            step1_frame,
+            client_row,
             text="No window selected",
             foreground="red",
-            font=("Arial", 9, "bold"),
+            font=("Arial", 8, "bold"),
             justify=tk.LEFT,
             anchor=tk.W,
         )
@@ -754,63 +1062,151 @@ class BossRespawnTimer:
             pady=(3, 0),
         )
 
-        step2_frame = ttk.LabelFrame(self.boss_tab, text="Monitoring", padding=4)
-        step2_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
-        btn2_frame = ttk.Frame(step2_frame)
-        btn2_frame.pack(fill=tk.X)
+        monitor_row = ttk.Frame(controls_frame)
+        monitor_row.pack(side=tk.TOP, fill=tk.X, pady=(2, 0))
         self.monitor_btn = ttk.Button(
-            btn2_frame,
+            monitor_row,
             text="Start Monitoring",
             command=self.toggle_monitoring,
-            width=15,
+            width=14,
             state=tk.DISABLED,
         )
         self.monitor_btn.pack(side=tk.LEFT, padx=3)
         self.monitoring_label = ttk.Label(
-            btn2_frame,
+            monitor_row,
             text="Stopped",
             foreground="red",
-            font=("Arial", 9, "bold"),
+            font=("Arial", 8, "bold"),
             justify=tk.LEFT,
             anchor=tk.W,
         )
-        self.monitoring_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=7)
+        self.monitoring_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.monitor_gap_label = ttk.Label(
+            controls_frame,
+            text=self.monitoring_gap_message,
+            foreground="#8a5a00",
+            font=("Arial", 7),
+            wraplength=max(120, self.root.winfo_width() - 24),
+            justify=tk.LEFT,
+        )
+        if self.monitoring_gap_message:
+            self._set_monitoring_gap_message(self.monitoring_gap_message)
 
-        info_frame = ttk.LabelFrame(self.boss_tab, text="Detection Status", padding=4)
-        info_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=3)
-        grid_frame = ttk.Frame(info_frame)
-        grid_frame.pack(fill=tk.X)
-        ttk.Label(grid_frame, text="Character:", font=("Arial", 8)).grid(
-            row=0, column=0, sticky=tk.W, padx=4
+        status_frame = ttk.Frame(self.boss_content, padding=(7, 1))
+        status_frame.pack(side=tk.TOP, fill=tk.X)
+        self.character_title_label = ttk.Label(
+            status_frame,
+            text="Character:",
+            font=("Arial", 8),
+        )
+        self.character_title_label.grid(
+            row=0,
+            column=0,
+            sticky=tk.W,
+            padx=(0, 3),
         )
         self.char_label = ttk.Label(
-            grid_frame,
+            status_frame,
             text="Not detected",
             foreground="orange",
             font=("Arial", 8, "bold"),
         )
-        self.char_label.grid(row=0, column=1, sticky=tk.W, padx=5)
-        ttk.Label(grid_frame, text="Announcement:", font=("Arial", 8)).grid(
-            row=0, column=2, sticky=tk.W, padx=4
+        self.char_label.grid(row=0, column=1, sticky=tk.W, padx=(0, 8))
+        self.announcement_title_label = ttk.Label(
+            status_frame,
+            text="Announce:",
+            font=("Arial", 8),
+        )
+        self.announcement_title_label.grid(
+            row=0,
+            column=2,
+            sticky=tk.W,
+            padx=(0, 3),
         )
         self.announce_label = ttk.Label(
-            grid_frame,
+            status_frame,
             text="Waiting...",
             foreground="orange",
             font=("Arial", 8, "bold"),
         )
-        self.announce_label.grid(row=0, column=3, sticky=tk.W, padx=5)
-        grid_frame.columnconfigure(1, weight=1)
-        grid_frame.columnconfigure(3, weight=1)
+        self.announce_label.grid(row=0, column=3, sticky=tk.W)
+        status_frame.columnconfigure(1, weight=1)
+        status_frame.columnconfigure(3, weight=3)
+        self.ocr_status_label = ttk.Label(
+            self.boss_content,
+            textvariable=self.ocr_status_var,
+            font=("Arial", 7),
+            wraplength=max(150, self.root.winfo_width() - 24),
+            justify=tk.LEFT,
+        )
+        self.ocr_status_label.pack(
+            side=tk.TOP,
+            fill=tk.X,
+            padx=7,
+            pady=(1, 2),
+        )
+
+        manual_frame = ttk.LabelFrame(
+            self.boss_content,
+            text="Record or correct a boss kill (manual only)",
+            padding=3,
+        )
+        manual_frame.pack(side=tk.TOP, fill=tk.X, padx=5, pady=2)
+        manual_boss_row = ttk.Frame(manual_frame)
+        manual_boss_row.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(manual_boss_row, text="Boss").pack(
+            side=tk.LEFT,
+            padx=(2, 3),
+        )
+        self.manual_boss_var = tk.StringVar(
+            value=self.bosses[0] if self.bosses else ""
+        )
+        ttk.Combobox(
+            manual_boss_row,
+            textvariable=self.manual_boss_var,
+            values=self.bosses,
+            state="readonly",
+            width=16,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Label(manual_boss_row, text="Map").pack(
+            side=tk.LEFT,
+            padx=(2, 3),
+        )
+        self.manual_map_var = tk.StringVar(value="Normal")
+        ttk.Combobox(
+            manual_boss_row,
+            textvariable=self.manual_map_var,
+            values=("Normal", "PK"),
+            state="readonly",
+            width=6,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        manual_time_row = ttk.Frame(manual_frame)
+        manual_time_row.pack(side=tk.TOP, fill=tk.X, pady=(2, 0))
+        ttk.Label(
+            manual_time_row,
+            text="Local kill time",
+        ).pack(side=tk.LEFT, padx=(2, 4))
+        self.manual_kill_time_var = tk.StringVar(
+            value=datetime.now().strftime("%Y-%m-%d %H:%M")
+        )
+        ttk.Entry(
+            manual_time_row,
+            textvariable=self.manual_kill_time_var,
+            width=17,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        self.manual_boss_save_button = ttk.Button(
+            manual_time_row,
+            text="Save correction",
+            command=self.add_manual_boss_kill,
+        )
+        self.manual_boss_save_button.pack(side=tk.LEFT, padx=3)
 
         table_frame = ttk.LabelFrame(
-            self.boss_tab,
-            text="Respawn Queue (ready first, earliest next)",
-            padding=4,
+            self.boss_content,
+            text="Respawn queue",
+            padding=3,
         )
-        table_frame.pack(fill=tk.BOTH, expand=True, padx=8, pady=3)
-        scroll = ttk.Scrollbar(table_frame)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        table_frame.pack(fill=tk.X, padx=5, pady=2)
         queue_header = ttk.Frame(table_frame)
         queue_header.pack(side=tk.TOP, fill=tk.X, pady=(0, 2))
         self.queue_status = ttk.Label(
@@ -828,25 +1224,39 @@ class BossRespawnTimer:
         self.tree = ttk.Treeview(
             table_frame,
             columns=("Order", "Boss", "Mode", "Respawn", "Remaining"),
-            height=5,
-            yscrollcommand=scroll.set,
+            height=2,
         )
-        scroll.config(command=self.tree.yview)
+        self.tree.tag_configure(
+            "ready_section",
+            background="#e8f4e8",
+            foreground="#245c2a",
+            font=("Arial", 8, "bold"),
+        )
+        self.tree.tag_configure(
+            "waiting_section",
+            background="#e8eef5",
+            foreground="#354c65",
+            font=("Arial", 8, "bold"),
+        )
         self.tree.heading("#0", text="")
         self.tree.heading("Order", text="Order")
         self.tree.heading("Boss", text="Boss")
         self.tree.heading("Mode", text="Mode")
-        self.tree.heading("Respawn", text="Respawn")
-        self.tree.heading("Remaining", text="In")
+        self.tree.heading(
+            "Respawn",
+            text=f"Respawn local\n{local_utc_offset_label()}",
+        )
+        self.tree.heading("Remaining", text="Remaining")
         self.tree.column("#0", width=0, stretch=False)
-        self.tree.column("Order", width=60, minwidth=36, anchor=tk.CENTER, stretch=False)
-        self.tree.column("Boss", width=90, minwidth=60, anchor=tk.W, stretch=True)
-        self.tree.column("Mode", width=50, minwidth=34, anchor=tk.CENTER, stretch=False)
-        self.tree.column("Respawn", width=55, minwidth=40, anchor=tk.CENTER, stretch=False)
-        self.tree.column("Remaining", width=50, minwidth=36, anchor=tk.CENTER, stretch=False)
-        self.tree.pack(fill=tk.BOTH, expand=True)
+        self.tree.column("Order", width=44, minwidth=28, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Boss", width=84, minwidth=46, anchor=tk.W, stretch=True)
+        self.tree.column("Mode", width=40, minwidth=30, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Respawn", width=82, minwidth=65, anchor=tk.CENTER, stretch=False)
+        self.tree.column("Remaining", width=90, minwidth=45, anchor=tk.CENTER, stretch=True)
+        self.tree.pack(fill=tk.X)
 
         self.tree_items = {}
+        self.section_item_ids = {}
 
         woe_frame = ttk.Frame(self.woe_tab, padding=6)
         woe_frame.pack(fill=tk.BOTH, expand=True)
@@ -854,8 +1264,8 @@ class BossRespawnTimer:
         woe_header.pack(fill=tk.X, pady=(0, 4))
         ttk.Label(
             woe_header,
-            text="WOE CASTLES - 10 OPEN",
-            font=("Segoe UI", 12, "bold"),
+            text="WOE CASTLES (10 open)",
+            font=("Segoe UI", 10, "bold"),
             foreground="#b28a37",
         ).pack(side=tk.LEFT, anchor=tk.W)
         self.send_castle_info_button = ttk.Button(
@@ -873,9 +1283,55 @@ class BossRespawnTimer:
             justify=tk.LEFT,
         )
         self.woe_status.pack(fill=tk.X, anchor=tk.W, pady=(0, 4))
+        if self.woe_owners:
+            self.woe_status.configure(
+                text=f"Loaded {len(self.woe_owners)} saved castle owners",
+                foreground="#666666",
+            )
+        castle_manual_frame = ttk.LabelFrame(
+            woe_frame,
+            text="Correct castle owner (manual only)",
+            padding=3,
+        )
+        castle_manual_frame.pack(fill=tk.X, pady=(0, 4))
+        castle_row = ttk.Frame(castle_manual_frame)
+        castle_row.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(castle_row, text="Castle").pack(
+            side=tk.LEFT,
+            padx=(2, 3),
+        )
+        self.manual_castle_var = tk.StringVar(
+            value=WOE_CASTLE_NAMES[0] if WOE_CASTLE_NAMES else ""
+        )
+        ttk.Combobox(
+            castle_row,
+            textvariable=self.manual_castle_var,
+            values=WOE_CASTLE_NAMES,
+            state="readonly",
+            width=18,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        guild_row = ttk.Frame(castle_manual_frame)
+        guild_row.pack(side=tk.TOP, fill=tk.X, pady=(2, 0))
+        ttk.Label(guild_row, text="Guild").pack(
+            side=tk.LEFT,
+            padx=(2, 3),
+        )
+        self.manual_guild_var = tk.StringVar(value="")
+        ttk.Entry(
+            guild_row,
+            textvariable=self.manual_guild_var,
+            width=18,
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        self.manual_castle_save_button = ttk.Button(
+            guild_row,
+            text="Save correction",
+            command=self.correct_manual_castle_owner,
+        )
+        self.manual_castle_save_button.pack(side=tk.LEFT, padx=3)
         cards_frame = ttk.Frame(woe_frame)
         cards_frame.pack(fill=tk.BOTH, expand=True)
         woe_canvas = tk.Canvas(cards_frame, highlightthickness=0)
+        self.woe_canvas = woe_canvas
         woe_scroll = ttk.Scrollbar(
             cards_frame,
             orient=tk.VERTICAL,
@@ -890,31 +1346,48 @@ class BossRespawnTimer:
             window=woe_grid,
             anchor=tk.NW,
         )
+        self.woe_realm_frames = []
+        self.woe_grid_columns = 0
 
         def update_scroll_region(_event):
             woe_canvas.configure(scrollregion=woe_canvas.bbox("all"))
 
         def update_grid_width(event):
             woe_canvas.itemconfigure(woe_grid_window, width=event.width)
+            columns = max(
+                1,
+                min(len(self.woe_realm_frames), event.width // 220),
+            )
+            if columns == self.woe_grid_columns:
+                return
+            previous_columns = self.woe_grid_columns
+            self.woe_grid_columns = columns
+            for frame in self.woe_realm_frames:
+                frame.grid_forget()
+            for column in range(max(previous_columns, columns)):
+                woe_grid.columnconfigure(
+                    column,
+                    weight=1 if column < columns else 0,
+                    uniform="realm" if column < columns else "",
+                )
+            for index, frame in enumerate(self.woe_realm_frames):
+                frame.grid(
+                    row=index // columns,
+                    column=index % columns,
+                    sticky=tk.NSEW,
+                    padx=4,
+                    pady=2,
+                )
 
         woe_grid.bind("<Configure>", update_scroll_region)
         woe_canvas.bind("<Configure>", update_grid_width)
-        for column, (realm, castles) in enumerate(WOE_CASTLE_GROUPS):
-            woe_grid.columnconfigure(column, weight=1, uniform="realm")
+        for realm, castles in WOE_CASTLE_GROUPS:
             realm_frame = ttk.LabelFrame(
                 woe_grid,
                 text=realm,
                 padding=6,
-                width=220,
             )
-            realm_frame.grid_propagate(False)
-            realm_frame.grid(
-                row=0,
-                column=column,
-                sticky=tk.NSEW,
-                padx=4,
-                pady=2,
-            )
+            self.woe_realm_frames.append(realm_frame)
             for castle in castles:
                 card = tk.Frame(
                     realm_frame,
@@ -935,11 +1408,12 @@ class BossRespawnTimer:
                     wraplength=100,
                     justify=tk.LEFT,
                 ).grid(row=0, column=0, sticky=tk.NSEW, padx=(0, 4))
+                guild = self.woe_owners.get(castle)
                 guild_label = tk.Label(
                     card,
-                    text="Awaiting",
+                    text=guild or "Awaiting",
                     background="#17212b",
-                    foreground="#b8c2ca",
+                    foreground="#f2f5f7" if guild else "#b8c2ca",
                     font=("Segoe UI", 8),
                     anchor=tk.W,
                     wraplength=100,
@@ -1313,6 +1787,17 @@ class BossRespawnTimer:
 
     def close_application(self):
         self._closing = True
+        if self.monitoring:
+            stopped_at = datetime.now().astimezone()
+            self.monitoring = False
+            self.last_monitoring_stopped_at = stopped_at
+            try:
+                self._save_monitoring_state(False, stopped_at)
+            except OSError as error:
+                messagebox.showwarning(
+                    "Monitoring history not saved",
+                    f"The app will close, but the monitoring pause could not be saved: {error}",
+                )
         self.monitoring = False
         with self.discord_worker_lock:
             if self.discord_worker is not None:
@@ -1322,33 +1807,85 @@ class BossRespawnTimer:
     def _resize_ui_to_window(self, event=None):
         if event is not None and event.widget is not self.root:
             return
+        self._schedule_boss_fit()
+        width = max(1, self.root.winfo_width())
+        height = max(1, self.root.winfo_height())
+        base_width, base_height = self.base_window_size
+        resize_scale = ui_resize_scale(
+            base_width,
+            base_height,
+            width,
+            height,
+        )
+        if abs(resize_scale - self.resize_scale) >= 0.02:
+            self.resize_scale = resize_scale
+            self.root.tk.call(
+                "tk",
+                "scaling",
+                self.base_tk_scaling * self.resize_scale,
+            )
+            self.row_height = max(
+                10,
+                round(self.base_row_height * self.resize_scale),
+            )
+            if self.queue_fit_row_height is not None:
+                self.row_height = min(
+                    self.row_height,
+                    self.queue_fit_row_height,
+                )
+            style = ttk.Style(self.root)
+            style.configure("Treeview", rowheight=self.row_height)
+            self.tree.tag_configure(
+                "ready_section",
+                font=("Arial", max(7, round(8 * self.resize_scale)), "bold"),
+            )
+            self.tree.tag_configure(
+                "waiting_section",
+                font=("Arial", max(7, round(8 * self.resize_scale)), "bold"),
+            )
         label_width = max(
-            120,
-            self.root.winfo_width() - self.select_button.winfo_width() - 56,
+            90,
+            width - self.select_button.winfo_width() - 48,
         )
         self.window_label.configure(wraplength=label_width)
         self.monitoring_label.configure(
-            wraplength=max(160, self.root.winfo_width() - self.monitor_btn.winfo_width() - 48)
+            wraplength=max(100, width - self.monitor_btn.winfo_width() - 40)
+        )
+        self.monitor_gap_label.configure(
+            wraplength=max(120, width - 24)
+        )
+        self.char_label.configure(
+            wraplength=max(60, (width - 150) // 3)
+        )
+        self.announce_label.configure(
+            wraplength=max(90, (width - 150) * 2 // 3)
+        )
+        self.ocr_status_label.configure(
+            wraplength=max(120, width - 24)
         )
         if self.discord_status_label is not None:
             self.discord_status_label.configure(
-                wraplength=max(140, self.root.winfo_width() - 170)
+                wraplength=max(100, width - 150)
             )
         self.woe_status.configure(
-            wraplength=max(240, self.woe_tab.winfo_width() - 32)
+            wraplength=max(120, self.woe_tab.winfo_width() - 24)
+        )
+        realm_width = max(
+            180,
+            self.woe_canvas.winfo_width() // max(1, self.woe_grid_columns),
         )
         for guild_label in self.woe_castles.values():
             guild_label.configure(
-                wraplength=max(80, (self.woe_tab.winfo_width() - 100) // 4)
+                wraplength=max(70, (realm_width - 36) // 2)
             )
 
-        tree_width = max(self.tree_min_width, self.tree.winfo_width() - 2)
-        order_width = max(34, int(tree_width * 0.16))
-        boss_width = max(56, int(tree_width * 0.31))
-        mode_width = max(32, int(tree_width * 0.14))
-        respawn_width = max(38, int(tree_width * 0.17))
+        tree_width = max(200, self.tree.winfo_width() - 2)
+        order_width = max(28, int(tree_width * 0.14))
+        boss_width = max(46, int(tree_width * 0.27))
+        mode_width = max(30, int(tree_width * 0.13))
+        respawn_width = max(65, int(tree_width * 0.27))
         remaining_width = max(
-            34,
+            45,
             tree_width - order_width - boss_width - mode_width - respawn_width,
         )
         self.tree.column("Order", width=order_width)
@@ -1356,7 +1893,110 @@ class BossRespawnTimer:
         self.tree.column("Mode", width=mode_width)
         self.tree.column("Respawn", width=respawn_width)
         self.tree.column("Remaining", width=remaining_width)
+
+    def _schedule_boss_fit(self, delay=50):
+        if self._closing or self._boss_fit_pending:
+            return
+        self._boss_fit_pending = True
+        self.root.after(delay, self._run_boss_fit)
+
+    def _run_boss_fit(self):
+        self._boss_fit_pending = False
+        self._fit_boss_content()
+
+    def _fit_boss_content(self):
+        if not self.root.winfo_exists():
+            return
+        canvas_height = self.boss_canvas.winfo_height()
+        if canvas_height <= 1:
+            self._schedule_boss_fit(100)
+            return
+        content_height = self.boss_content.winfo_reqheight()
+        root_height = self.root.winfo_height()
+        screen_height = self.root.winfo_screenheight()
+        margin = round(48 * self.dpi_scale)
+        minimum_height = self.root.minsize()[1]
+        top = max(0, self.root.winfo_rooty())
+        safe_bottom = screen_height - margin
+        if top + root_height > safe_bottom and root_height <= safe_bottom:
+            target_top = max(0, safe_bottom - root_height)
+            target_y = self.root.winfo_y() + target_top - top
+            self.root.geometry(
+                f"{self.root.winfo_width()}x{root_height}"
+                f"+{self.root.winfo_x()}+{target_y}"
+            )
+            self._schedule_boss_fit(150)
+            return
+        maximum_height = max(
+            minimum_height,
+            safe_bottom - top,
+        )
+        maximum_canvas_height = canvas_height + max(
+            0,
+            maximum_height - root_height,
+        )
+        height_shortfall = content_height - maximum_canvas_height
+        if height_shortfall > 0 and self.row_height > 10:
+            row_count = max(1, int(self.tree.cget("height")))
+            reduction = math.ceil(height_shortfall / row_count)
+            self.queue_fit_row_height = max(10, self.row_height - reduction)
+            if self.queue_fit_row_height < self.row_height:
+                self.row_height = self.queue_fit_row_height
+                ttk.Style(self.root).configure(
+                    "Treeview",
+                    rowheight=self.row_height,
+                )
+                self._schedule_boss_fit()
+                return
+        new_height = max(
+            minimum_height,
+            min(
+                maximum_height,
+                root_height + content_height - canvas_height,
+            ),
+        )
+        if abs(new_height - root_height) > 2:
+            self.root.geometry(
+                f"{self.root.winfo_width()}x{new_height}"
+            )
+            self._schedule_boss_fit(150)
+            return
+
+        self.boss_canvas.itemconfigure(
+            self.boss_content_window,
+            height=content_height,
+        )
+        self.root.after_idle(self._update_boss_scrollbar)
     
+    def _update_boss_scrollbar(self):
+        bounds = self.boss_canvas.bbox("all")
+        if not bounds:
+            return
+        content_height = bounds[3] - bounds[1]
+        if content_height > self.boss_canvas.winfo_height() + 1:
+            if not self.boss_scrollbar.winfo_manager():
+                self.boss_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        else:
+            self.boss_scrollbar.pack_forget()
+
+    def _set_monitoring_gap_message(self, message):
+        self.monitoring_gap_message = message
+        if message:
+            if not self.monitor_gap_label.winfo_manager():
+                self.monitor_gap_label.pack(
+                    side=tk.TOP,
+                    fill=tk.X,
+                    anchor=tk.W,
+                    padx=4,
+                    pady=(1, 0),
+                )
+            self.monitor_gap_label.configure(
+                text=message,
+                foreground="#8a5a00",
+            )
+        else:
+            self.monitor_gap_label.pack_forget()
+
     def select_window(self):
         """Select one of the visible Ragnarok clients by its process identity."""
         try:
@@ -1540,22 +2180,48 @@ class BossRespawnTimer:
         x = min(x, max(work_left, work_right - dialog_width))
         y = min(y, max(work_top, work_bottom - dialog_height))
         position_window(select_win.winfo_id(), x, y)
-    
+
     def toggle_monitoring(self):
         """Start/stop monitoring"""
         if not self.selected_window:
             messagebox.showerror("No client selected", "Select a Ragnarok client first.")
             return
-        
-        self.monitoring = not self.monitoring
-        
-        if self.monitoring:
+
+        if not self.monitoring:
+            started_at = datetime.now().astimezone()
+            gap_message = ""
+            if self.last_monitoring_stopped_at is not None:
+                gap_message = format_monitoring_gap(
+                    self.last_monitoring_stopped_at,
+                    started_at,
+                )
+            self._set_monitoring_gap_message(gap_message)
+            self.monitoring = True
+            try:
+                self._save_monitoring_state(True, started_at)
+            except OSError as error:
+                self.monitoring = False
+                messagebox.showerror(
+                    "Monitoring history unavailable",
+                    f"Monitoring did not start because its pause history could not be saved: {error}",
+                )
+                return
+            self.monitor_state_last_saved = time.monotonic()
             self.monitoring_label.config(text="Running", foreground="green")
             self.monitor_btn.config(text="Stop Monitoring")
             monitor_thread = threading.Thread(target=self.monitor_screen, daemon=True)
             monitor_thread.start()
         else:
+            stopped_at = datetime.now().astimezone()
             self.monitoring = False
+            self.last_monitoring_stopped_at = stopped_at
+            try:
+                self._save_monitoring_state(False, stopped_at)
+            except OSError as error:
+                messagebox.showwarning(
+                    "Monitoring history not saved",
+                    f"Monitoring stopped, but its pause time could not be saved: {error}",
+                )
             self.monitoring_label.config(text="Stopped", foreground="red")
             self.monitor_btn.config(text="Start Monitoring")
     
@@ -1581,6 +2247,12 @@ class BossRespawnTimer:
 
         try:
             while self.monitoring:
+                if time.monotonic() - self.monitor_state_last_saved >= 30:
+                    self._save_monitoring_state(
+                        True,
+                        datetime.now().astimezone(),
+                    )
+                    self.monitor_state_last_saved = time.monotonic()
                 window = self.selected_window
                 if not is_valid_game_window(window["hwnd"], window["pid"]):
                     raise RuntimeError(
@@ -1601,6 +2273,20 @@ class BossRespawnTimer:
                 geometry = get_window_geometry(window["hwnd"])
                 char_region = CHARACTER_REGION
                 announce_region = announcement_region_for_window(geometry)
+                char_diagnostic_context = {
+                    "target_pid": window["pid"],
+                    "target_hwnd": f"0x{window['hwnd']:X}",
+                    "roi_name": "character",
+                    "client_relative_bounds": char_region,
+                    "coordinate_space": "window-relative logical pixels",
+                }
+                announce_diagnostic_context = {
+                    "target_pid": window["pid"],
+                    "target_hwnd": f"0x{window['hwnd']:X}",
+                    "roi_name": "announcement",
+                    "client_relative_bounds": announce_region,
+                    "coordinate_space": "window-relative logical pixels",
+                }
 
                 frame_image = None
                 if window_capture is not None:
@@ -1652,7 +2338,10 @@ class BossRespawnTimer:
                     char_img = capture_window_region(geometry, char_region)
                     announce_img = capture_window_region(geometry, announce_region)
 
-                char_name = self.extract_text(char_img)
+                char_name = self.extract_text(
+                    char_img,
+                    diagnostic_context=char_diagnostic_context,
+                )
                 if char_name and len(char_name) > 1:
                     self.detected_character = char_name
                     self.root.after(
@@ -1660,18 +2349,60 @@ class BossRespawnTimer:
                         lambda n=char_name: self.char_label.config(text=n, foreground="green"),
                     )
 
-                announcement_text = self.extract_announcement_text(announce_img)
-                boss_info = self.parse_announcement(announcement_text or "")
-                if boss_info:
-                    boss_name, map_type = boss_info
+                announcement_text = self.extract_announcement_text(
+                    announce_img,
+                    diagnostic_context=announce_diagnostic_context,
+                )
+                boss_infos = self.parse_announcements(announcement_text or "")
+                announcement_diagnostic = self._latest_announcement_diagnostic
+                self._latest_announcement_diagnostic = None
+                if announcement_diagnostic is not None:
+                    self.ocr_diagnostics.set_decision(
+                        announcement_diagnostic,
+                        accepted=bool(boss_infos),
+                        recognized=(
+                            [
+                                {"boss": boss_name, "map_type": map_type}
+                                for boss_name, map_type in boss_infos
+                            ]
+                            if boss_infos
+                            else None
+                        ),
+                        decision_reason=(
+                            "one or more known bosses and explicit map modes matched"
+                            if boss_infos
+                            else "OCR did not match a known boss and explicit map mode"
+                        ),
+                    )
+                match_summary = ", ".join(
+                    f"{boss_name} ({map_type})"
+                    for boss_name, map_type in boss_infos
+                )
+                self.root.after(
+                    0,
+                    lambda status=(
+                        "Target PID {} / HWND 0x{:X}\n"
+                        "Frame OCR: name={}; text={}; match={}".format(
+                            window["pid"],
+                            window["hwnd"],
+                            char_name or "not detected",
+                            " ".join(
+                                (announcement_text or "no gold text").split()
+                            )[:48],
+                            match_summary or "no boss",
+                        )
+                    ): self.ocr_status_var.set(status),
+                )
+                if boss_infos:
                     self.root.after(
                         0,
-                        lambda name=boss_name, kind=map_type: self.announce_label.config(
-                            text=f"{name} ({kind})",
+                        lambda matches=match_summary: self.announce_label.config(
+                            text=matches,
                             foreground="green",
                         ),
                     )
-                    self.log_boss_kill(boss_name, map_type)
+                    for boss_name, map_type in boss_infos:
+                        self.log_boss_kill(boss_name, map_type)
 
                 woe_info = parse_woe_announcement(announcement_text)
                 if woe_info:
@@ -1689,10 +2420,20 @@ class BossRespawnTimer:
                 window_capture.close()
 
     def monitoring_failed(self, error):
+        stopped_at = datetime.now().astimezone()
+        self.last_monitoring_stopped_at = stopped_at
+        try:
+            self._save_monitoring_state(False, stopped_at)
+        except OSError as save_error:
+            error = f"{error} (monitoring pause could not be saved: {save_error})"
         self.monitoring_label.config(text=f"Capture failed: {error}", foreground="red")
         self.monitor_btn.config(text="Start Monitoring")
+        self._set_monitoring_gap_message(
+            f"Monitoring stopped at {stopped_at:%Y-%m-%d %H:%M} "
+            f"{local_utc_offset_label(stopped_at)}."
+        )
     
-    def extract_text(self, img):
+    def extract_text(self, img, diagnostic_context=None):
         """Recognize the configured character name without accepting overlay text."""
         img_np = np.array(img)
         gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
@@ -1714,8 +2455,34 @@ class BossRespawnTimer:
                 fy=scale,
                 interpolation=cv2.INTER_CUBIC,
             )
-            text = pytesseract.image_to_string(enlarged, config=config)
+            if diagnostic_context is None:
+                text = pytesseract.image_to_string(enlarged, config=config)
+                diagnostic_record = None
+            else:
+                text, diagnostic_record = self.ocr_diagnostics.run(
+                    img,
+                    enlarged,
+                    pytesseract.image_to_string,
+                    config=config,
+                    scale=scale,
+                    metadata=diagnostic_context,
+                )
             character_name = normalize_character_ocr(text)
+            if diagnostic_record is not None:
+                self.ocr_diagnostics.set_decision(
+                    diagnostic_record,
+                    accepted=bool(character_name),
+                    recognized=(
+                        {"character": character_name}
+                        if character_name
+                        else None
+                    ),
+                    decision_reason=(
+                        "character name normalized"
+                        if character_name
+                        else "OCR text did not normalize to a character name"
+                    ),
+                )
             if character_name:
                 return character_name
         return None
@@ -1724,8 +2491,9 @@ class BossRespawnTimer:
         """Detect a wrapped gold boss banner and OCR its text."""
         return self.parse_announcement(self.extract_announcement_text(img) or "")
 
-    def extract_announcement_text(self, img):
+    def extract_announcement_text(self, img, diagnostic_context=None):
         """OCR the gold announcement region once for all announcement types."""
+        self._latest_announcement_diagnostic = None
         img_np = np.array(img)
         img_hsv = cv2.cvtColor(img_np, cv2.COLOR_RGB2HSV)
 
@@ -1744,37 +2512,183 @@ class BossRespawnTimer:
         if cv2.countNonZero(text_mask) >= min_pixels:
             mask = text_mask
 
-        scale = ocr_scale_for_height(mask.shape[0], target_height=1215, low=3, high=4)
+        height, width = mask.shape
+        crop_left, crop_top, crop_right, crop_bottom = (
+            announcement_ocr_crop_bounds(width, height)
+        )
+        ocr_mask = mask[crop_top:crop_bottom, crop_left:crop_right]
+        scale = ocr_scale_for_height(
+            ocr_mask.shape[0],
+            target_height=1215,
+            low=3,
+            high=4,
+        )
         enlarged = cv2.resize(
-            mask,
+            ocr_mask,
             None,
             fx=scale,
             fy=scale,
             interpolation=cv2.INTER_CUBIC,
         )
-        text = pytesseract.image_to_string(enlarged, config="--psm 6 --oem 3")
+        config = "--psm 6 --oem 3"
+        capture_metadata = diagnostic_context
+        if diagnostic_context is not None:
+            capture_metadata = dict(diagnostic_context)
+            capture_metadata["ocr_subregion_pixels"] = [
+                crop_left,
+                crop_top,
+                crop_right,
+                crop_bottom,
+            ]
+        if diagnostic_context is None:
+            text = pytesseract.image_to_string(enlarged, config=config)
+        else:
+            text, self._latest_announcement_diagnostic = self.ocr_diagnostics.run(
+                img,
+                enlarged,
+                pytesseract.image_to_string,
+                config=config,
+                scale=scale,
+                metadata=capture_metadata,
+            )
 
         if not text.strip():
+            if self._latest_announcement_diagnostic is not None:
+                self.ocr_diagnostics.set_decision(
+                    self._latest_announcement_diagnostic,
+                    accepted=False,
+                    decision_reason="OCR returned empty text",
+                )
             return None
 
         return text
     
     def parse_announcement(self, text):
-        """Identify a boss and map mode from wrapped announcement text."""
-        text_clean = re.sub(r"[^a-z0-9]+", " ", text.casefold()).strip()
-        compact_text = text_clean.replace(" ", "")
+        """Match a known boss only in an explicit defeated-boss banner."""
+        tokens = re.findall(r"[a-z0-9]+", (text or "").casefold())
+        if not tokens:
+            return None
 
+        def similarity(left, right):
+            return SequenceMatcher(None, left, right).ratio()
+
+        if not any(similarity(token, "breaking") >= 0.72 for token in tokens):
+            return None
+        if not any(similarity(token, "defeated") >= 0.78 for token in tokens):
+            return None
+        if not any(token.startswith("adventur") for token in tokens):
+            return None
+
+        pvp_seen = any(token in {"pk", "pvp", "pyp"} for token in tokens) or any(
+            tokens[index:index + 3] in (["p", "v", "p"], ["p", "y", "p"])
+            for index in range(max(0, len(tokens) - 2))
+        )
+        normal_seen = any(
+            token == "normal" or similarity(token, "normal") >= 0.72
+            for token in tokens
+        )
+        if pvp_seen == normal_seen:
+            return None
+        map_type = "pk" if pvp_seen else "normal"
+
+        signature_seen = any(
+            similarity(token, expected) >= threshold
+            for token in tokens
+            for expected, threshold in (
+                ("strongest", 0.75),
+                ("powerful", 0.75),
+                ("boss", 0.70),
+            )
+        )
+        if not signature_seen:
+            return None
+
+        candidates = []
         for boss in self.bosses:
-            compact_boss = re.sub(r"[^a-z0-9]+", "", boss.casefold())
-            if compact_boss in compact_text:
-                map_type = (
-                    "pk"
-                    if re.search(r"\bpk\b|\bp[\s-]*v[\s-]*p\b", text_clean)
-                    else "normal"
-                )
-                return (boss, map_type)
+            expected_tokens = re.findall(r"[a-z0-9]+", boss.casefold())
+            positions = []
+            scores = []
+            start = 0
+            for expected in expected_tokens:
+                threshold = 0.76 if len(expected) <= 4 else 0.66
+                matches = [
+                    (similarity(token, expected), index)
+                    for index, token in enumerate(tokens[start:], start)
+                    if similarity(token, expected) >= threshold
+                ]
+                if not matches:
+                    break
+                score, index = max(matches)
+                positions.append(index)
+                scores.append(score)
+                start = index + 1
+            if len(scores) == len(expected_tokens):
+                candidates.append((sum(scores) / len(scores), boss))
 
-        return None
+        if not candidates:
+            return None
+        candidates.sort(reverse=True)
+        if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.08:
+            return None
+        return candidates[0][1], map_type
+
+    def parse_announcements(self, text):
+        """Parse each independently-modeled defeated banner in one OCR result."""
+        tokens = re.findall(r"[a-z0-9]+", (text or "").casefold())
+        if not tokens:
+            return []
+
+        def similarity(left, right):
+            return SequenceMatcher(None, left, right).ratio()
+
+        mode_positions = []
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token in {"pk", "pvp", "pyp"}:
+                mode_positions.append((index, "pk"))
+            elif tokens[index:index + 3] in (
+                ["p", "v", "p"],
+                ["p", "y", "p"],
+            ):
+                mode_positions.append((index, "pk"))
+                index += 2
+            elif token == "normal" or similarity(token, "normal") >= 0.72:
+                mode_positions.append((index, "normal"))
+            index += 1
+
+        breaking_positions = [
+            index
+            for index, token in enumerate(tokens)
+            if similarity(token, "breaking") >= 0.72
+        ]
+        matches = []
+        for mode_index, map_type in mode_positions:
+            preceding_breaks = [
+                index for index in breaking_positions if index <= mode_index
+            ]
+            if not preceding_breaks:
+                continue
+            start = preceding_breaks[-1]
+            end = next(
+                (
+                    index
+                    for index in range(mode_index, len(tokens))
+                    if tokens[index].startswith("adventur")
+                ),
+                None,
+            )
+            if end is None or any(
+                other_index != mode_index
+                and start <= other_index <= end
+                for other_index, _other_type in mode_positions
+            ):
+                continue
+
+            match = self.parse_announcement(" ".join(tokens[start:end + 1]))
+            if match and match[1] == map_type and match not in matches:
+                matches.append(match)
+        return matches
 
     def log_woe_event(self, guild, castle, _location):
         castle = normalize_woe_castle_name(castle)
@@ -1796,7 +2710,17 @@ class BossRespawnTimer:
         ):
             return
 
-        owners[castle] = guild
+        updated_owners = dict(owners)
+        updated_owners[castle] = guild
+        try:
+            self.save_castle_owners(updated_owners)
+        except OSError as error:
+            self.woe_status.configure(
+                text=f"Could not save owner for {castle}: {error}",
+                foreground="red",
+            )
+            return
+        self.woe_owners = updated_owners
         now = datetime.now()
         guild_label.configure(text=guild, foreground="#f2f5f7")
         self.woe_status.configure(
@@ -1813,7 +2737,7 @@ class BossRespawnTimer:
                     guild,
                     previous_owner,
                     [
-                        (castle_name, owners.get(castle_name))
+                        (castle_name, updated_owners.get(castle_name))
                         for castle_name in WOE_CASTLE_NAMES
                     ],
                 )
@@ -1821,27 +2745,139 @@ class BossRespawnTimer:
                 self._discord_delivery_result("castle", False, str(error))
             else:
                 self._queue_discord_notification(payloads, "castle")
+
+    def add_manual_boss_kill(self):
+        boss_name = self.manual_boss_var.get().strip()
+        map_type = self.manual_map_var.get().strip().casefold()
+        if boss_name not in self.bosses:
+            messagebox.showerror("Invalid boss", "Select a boss from the list.")
+            return
+        if map_type not in RESPAWN_TIMES:
+            messagebox.showerror("Invalid map", "Select Normal or PK.")
+            return
+        try:
+            kill_time = datetime.strptime(
+                self.manual_kill_time_var.get().strip(),
+                "%Y-%m-%d %H:%M",
+            )
+        except ValueError:
+            messagebox.showerror(
+                "Invalid kill time",
+                "Enter local time as YYYY-MM-DD HH:MM.",
+            )
+            return
+        if kill_time > datetime.now():
+            messagebox.showerror(
+                "Invalid kill time",
+                "The kill time cannot be in the future.",
+            )
+            return
+
+        record = make_kill_record(kill_time, map_type)
+        with self.kill_log_lock:
+            previous_boss_timers = self.kill_log.get(boss_name)
+            if isinstance(previous_boss_timers, dict):
+                updated_boss_timers = dict(previous_boss_timers)
+            elif previous_boss_timers is None:
+                updated_boss_timers = {}
+            else:
+                updated_boss_timers = {
+                    UNPARSED_LEGACY_RECORD: previous_boss_timers
+                }
+            updated_boss_timers[map_type] = record
+            self.kill_log[boss_name] = updated_boss_timers
+            try:
+                self.save_kill_log()
+            except OSError as error:
+                if previous_boss_timers is None:
+                    self.kill_log.pop(boss_name, None)
+                else:
+                    self.kill_log[boss_name] = previous_boss_timers
+                messagebox.showerror(
+                    "Correction not saved",
+                    f"Could not save the manual timer: {error}",
+                )
+                return
+
+        self.root.after(0, self.refresh_respawn_queue)
+        self.root.after(
+            0,
+            lambda name=boss_name, kind=map_type, when=kill_time: (
+                self.announce_label.config(
+                    text=f"Manual: {name} ({kind.upper()})",
+                    foreground="blue",
+                ),
+                self.raw_announcement_label.config(
+                    text=f"Manually recorded local kill time: {when:%Y-%m-%d %H:%M}"
+                ),
+            ),
+        )
+
+    def correct_manual_castle_owner(self):
+        castle = normalize_woe_castle_name(self.manual_castle_var.get().strip())
+        guild = self.manual_guild_var.get().strip()
+        if castle not in WOE_CASTLE_NAMES:
+            messagebox.showerror("Invalid castle", "Select a castle from the list.")
+            return
+        if not guild:
+            messagebox.showerror("Invalid guild", "Enter a guild name.")
+            return
+
+        updated_owners = dict(self.woe_owners)
+        updated_owners[castle] = guild
+        try:
+            self.save_castle_owners(updated_owners)
+        except OSError as error:
+            messagebox.showerror(
+                "Correction not saved",
+                f"Could not save the castle owner: {error}",
+            )
+            return
+
+        self.woe_owners = updated_owners
+        self.woe_castles[castle].configure(
+            text=guild,
+            foreground="#f2f5f7",
+        )
+        now = datetime.now()
+        self.woe_status.configure(
+            text=f"Manual correction: {castle} held by {guild} · Updated {now:%H:%M:%S}",
+            foreground="blue",
+        )
     
     def log_boss_kill(self, boss_name, map_type):
-        """Log a boss kill"""
+        """Log a boss kill unless its respawn window is still active."""
         if map_type not in RESPAWN_TIMES:
             raise ValueError(f"Unsupported map type: {map_type}")
         now = datetime.now()
         detection_key = (boss_name, map_type)
-        if (
-            self.last_detected_timer == detection_key
-            and self.last_detection_time
-            and (now - self.last_detection_time).total_seconds() < 10
-        ):
+        with self.kill_log_lock:
+            boss_timers = self.kill_log.get(boss_name, {})
+            existing_record = (
+                boss_timers.get(map_type)
+                if isinstance(boss_timers, dict)
+                else None
+            )
+            parsed_record = parse_kill_record(existing_record, map_type)
+            if parsed_record is not None:
+                _, respawn_time, _ = parsed_record
+                if _now_for_timestamp(respawn_time, now) < respawn_time:
+                    return
+
+            if (
+                self.last_detected_timer == detection_key
+                and self.last_detection_time
+                and (now - self.last_detection_time).total_seconds() < 10
+            ):
+                self.last_detection_time = now
+                return
+
+            self.last_detected_timer = detection_key
             self.last_detection_time = now
-            return
 
-        self.last_detected_timer = detection_key
-        self.last_detection_time = now
-
-        record = make_kill_record(now, map_type)
-        self.kill_log.setdefault(boss_name, {})[map_type] = record
-        self.save_kill_log()
+            record = make_kill_record(now, map_type)
+            self.kill_log.setdefault(boss_name, {})[map_type] = record
+            self.save_kill_log()
         if not getattr(self, "_closing", False):
             self.root.after(0, self.refresh_respawn_queue)
             if getattr(self, "settings", {}).get("boss_discord_enabled"):
@@ -1864,32 +2900,73 @@ class BossRespawnTimer:
                     self._queue_discord_notification(payloads, "boss")
 
     def refresh_respawn_queue(self):
-        """Render recorded timers in ready-first, earliest-respawn order."""
+        """Render ready and waiting timers with every row visible at once."""
         entries = build_respawn_queue(self.kill_log, self.bosses)
+        ready_entries = [entry for entry in entries if entry["ready"]]
+        waiting_entries = [entry for entry in entries if not entry["ready"]]
         visible_keys = set()
-        for index, entry in enumerate(entries):
-            key = (entry["boss"], entry["map_type"])
-            visible_keys.add(key)
-            values = (
-                entry["order"],
-                entry["boss"],
-                entry["mode"],
-                entry["respawn"],
-                entry["remaining"],
-            )
-            item_id = self.tree_items.get(key)
-            if item_id is None:
-                item_id = self.tree.insert("", index, values=values)
-                self.tree_items[key] = item_id
+        ordered_item_ids = []
+        sections = (
+            ("ready", "READY / ALIVE", ready_entries, "ready_section"),
+            (
+                "waiting",
+                "WAITING TO RESPAWN",
+                waiting_entries,
+                "waiting_section",
+            ),
+        )
+        for section_name, title, section_entries, tag in sections:
+            section_iid = f"queue-{section_name}-section"
+            self.section_item_ids[section_name] = section_iid
+            section_values = ("", f"{title} ({len(section_entries)})", "", "", "")
+            if not self.tree.exists(section_iid):
+                self.tree.insert(
+                    "",
+                    "end",
+                    iid=section_iid,
+                    values=section_values,
+                    tags=(tag,),
+                )
             else:
-                self.tree.item(item_id, values=values)
-            self.tree.move(item_id, "", index)
+                self.tree.item(
+                    section_iid,
+                    values=section_values,
+                    tags=(tag,),
+                )
+            ordered_item_ids.append(section_iid)
+
+            for entry in section_entries:
+                key = (entry["boss"], entry["map_type"])
+                visible_keys.add(key)
+                values = (
+                    entry["order"],
+                    entry["boss"],
+                    entry["mode"],
+                    entry["respawn"],
+                    entry["remaining"],
+                )
+                item_id = self.tree_items.get(key)
+                if item_id is None:
+                    item_id = self.tree.insert("", "end", values=values)
+                    self.tree_items[key] = item_id
+                else:
+                    self.tree.item(item_id, values=values)
+                ordered_item_ids.append(item_id)
 
         for key in list(self.tree_items):
             if key not in visible_keys:
                 self.tree.delete(self.tree_items.pop(key))
 
-        ready_count = sum(entry["ready"] for entry in entries)
+        for index, item_id in enumerate(ordered_item_ids):
+            self.tree.move(item_id, "", index)
+
+        self.tree.configure(height=max(2, len(ordered_item_ids)))
+        self._schedule_boss_fit()
+        self.tree.heading(
+            "Respawn",
+            text=f"Respawn local\n{local_utc_offset_label()}",
+        )
+        ready_count = len(ready_entries)
         if entries:
             self.queue_status.configure(
                 text=f"{ready_count} ready | {len(entries) - ready_count} upcoming"
@@ -1900,6 +2977,13 @@ class BossRespawnTimer:
     def update_timers(self):
         """Update all timers every second"""
         self.refresh_respawn_queue()
+        if not self.monitoring and self.last_monitoring_stopped_at is not None:
+            gap_message = format_monitoring_gap(
+                self.last_monitoring_stopped_at,
+                datetime.now().astimezone(),
+            )
+            if gap_message != self.monitoring_gap_message:
+                self._set_monitoring_gap_message(gap_message)
         
         self.root.after(1000, self.update_timers)
 
@@ -1909,7 +2993,7 @@ if __name__ == "__main__":
     try:
         app = BossRespawnTimer(root)
     except RuntimeError as error:
-        messagebox.showerror("Unable to load kill history", str(error))
+        messagebox.showerror("Unable to load application data", str(error))
         root.destroy()
     else:
         root.mainloop()

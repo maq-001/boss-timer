@@ -2,9 +2,12 @@ __pycache__/
 *.py[cod]
 .venv/
 data/kill_log.json
+data/castle_owners.json
+data/monitoring_state.json
 data/config.json
 debug_*.png
 debug_coords/
 diagnostics/
+data/diagnostics/
 test_captures/
 data/settings.json

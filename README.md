@@ -1,6 +1,6 @@
-# MaqTools-RO
+# MaqTools-RO Beta 1.1
 
-A lightweight MVP that detects Ragnarok Global Zero boss announcements, tracks respawn timers, and monitors WoE castle-control announcements.
+A compact Ragnarok Global Zero assistant that detects boss announcements, tracks respawn timers, and monitors WoE castle-control announcements.
 
 ## Quick Start
 
@@ -34,12 +34,13 @@ This utility automatically:
 5. **Shows character-region OCR** - Displays the text read from the upper-left character area
 6. **Tracks all bosses** - 13 Ragnarok bosses with both Normal and PK map types supported
 7. **Optional Discord updates** - Posts accepted boss kills and confirmed castle-owner changes to a locally configured webhook
+8. **Corrects records manually** - Adjust a boss kill time or castle owner without creating a Discord announcement
 
 ## Window capture
 
 The app lists visible `Ragnarok : Zero Global` clients, including smaller sub-clients, and excludes the timer itself. The picker identifies each instance by display, physical size/position, PID, and HWND; select a row to see its full process path, display resolution, and DPI. Physical window capture is recalculated for the selected HWND, so clients can be on monitors with different sizes and scaling.
 
-The timer window opens at a compact size appropriate for the current screen, can be resized, and wraps long status text. The table shows each boss once, with separate Normal and PK next-respawn/countdown columns, and scrolls when the display is too short to show every boss at once.
+The timer window opens at a compact size appropriate for the current screen, can be resized, and wraps long status text. The respawn queue separates `READY / ALIVE` entries from `WAITING TO RESPAWN` entries. It is sized to show the current full queue (22 recorded entries at release) and its section headings without an internal scrollbar; on tight displays, row height shrinks to 10 pixels, with outer-page scrolling only when the screen cannot physically fit the content.
 
 Capture first uses Windows Graphics Capture for the exact selected HWND, so an unobstructed game image can be read even when another window covers it. The capture frame pool follows client-size changes, including changes after moving a client between differently scaled displays. Windows may show a yellow capture border. This is a supported Windows API; it does not read game memory, inject code, or take focus.
 
@@ -52,8 +53,8 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 ```
 1. Select the Ragnarok client to monitor.
 2. Start monitoring. Character and boss announcement status appear above the timer table.
-3. The queue shows each recorded boss/mode timer on its own row. Ready bosses appear first, then upcoming respawns in chronological order.
-4. Open **WoE Castles** to see all 10 open castles grouped by realm. Each compact card updates with its current guild occupant; scroll the tab on smaller windows. OCR is matched to the known castle names before updating, and unknown text cannot create duplicate cards. Ownership is held for the current app run.
+3. The queue groups ready bosses under `READY / ALIVE`, followed by upcoming timers under `WAITING TO RESPAWN` in chronological order.
+4. Open **WoE Castles** to see all 10 open castles grouped by realm. Each compact card updates with its current guild occupant; scroll the tab on smaller windows. OCR is matched to the known castle names before updating, and unknown text cannot create duplicate cards. Ownership is saved locally.
 ```
 
 ## Usage - 2 Steps
@@ -69,10 +70,12 @@ Windows Graphics Capture bindings are installed automatically on Python 3.11+. P
 - Character status shows the OCR text when the selected game region is readable
 - Kill any boss in-game
 - The detected announcement updates only its matching Normal or PK timer
-- The queue shows `READY`, `NEXT`, `AFTER`, then later respawns; timers with no recorded kill are hidden
-- Respawn time is local `HH:MM`; remaining time is `H:MM` (Normal 2:55, PK 1:55 at full duration)
+- The queue groups ready bosses under `READY / ALIVE` and upcoming timers under `WAITING TO RESPAWN`; timers with no recorded kill are hidden
+- Respawn time is local `HH:MM`; remaining time uses hours and minutes (for example, `3 hr 7 min`). The queue heading shows the current local UTC offset.
 
 The queue orders respawns by timing priority; it does not provide map navigation. Legacy single-mode kill logs migrate to separate Normal and PK timers using the current durations. Already separated mode records retain their saved kill times and respawn fields on startup, and unrecognized records are preserved. A malformed JSON file triggers an error instead of being replaced.
+
+Monitoring heartbeats and stop times are saved locally. If the app restarts after monitoring was interrupted, it reports the local time span during which announcements may have been missed. OCR diagnostic crops and metadata are also stored locally under the ignored `data/diagnostics/` folder and pruned to the latest 300 captures or seven days.
 
 ## Features
 
@@ -84,6 +87,8 @@ The queue orders respawns by timing priority; it does not provide map navigation
 | 13 Ragnarok bosses | ✅ |
 | Separate Normal and PK queue entries per boss | ✅ |
 | WoE castle-control monitor tab | ✅ |
+| Manual boss timer and castle owner corrections | ✅ |
+| Monitoring-gap recovery notice after restart | ✅ |
 | Persistent kill logs | ✅ |
 | Normal 175-minute and PK 115-minute durations | ✅ |
 | Reads selected-window frames only (no memory access or injection) | ✅ |
